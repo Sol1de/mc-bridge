@@ -1,0 +1,11 @@
+[package]
+name = "mc-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Minecraft facade for native code running inside a Java 21 JVM on Windows x64"
+repository = "https://github.com/Sol1de/mc-bridge"
+readme = "README.md"
+
+[dependencies]
+jvm-link = "0.1.0"

@@ -1,0 +1,881 @@
+use crate::{BridgeError, Result};
+use jvm_link::jni::{self, Env};
+use std::sync::{Mutex, MutexGuard};
+
+/// Connection lifecycle state of a [`Session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// Session is initialized and ready for operations.
+    Connected,
+    /// Disconnect started (or cleanup needs retry); new operations are rejected.
+    Disconnecting,
+    /// Session resources and the borrowed `jvm-link` connection are closed.
+    Disconnected,
+}
+
+/// Entry point for borrowing the host JVM and opening a Minecraft [`Session`].
+pub struct Bridge;
+
+impl Bridge {
+    /// Borrows the existing Java 21 host JVM through `jvm-link` and opens a [`Session`].
+    ///
+    /// Never creates or destroys a JVM, and never installs a parallel attach mechanism.
+    /// On partial initialization failure, any already-acquired session resources and the
+    /// borrowed `jvm-link` connection are cleaned up before returning `Err`.
+    ///
+    /// Reconnection after failure or [`Session::disconnect`] is always explicit via a
+    /// new call to `Bridge::connect`.
+    ///
+    /// # Safety
+    /// The host must keep its JVM and `jvm.dll` alive until [`Session::disconnect`]
+    /// returns `Ok(())` and the returned [`Session`] is dropped. If `connect`,
+    /// `disconnect`, or `Drop` leaves `jvm-link` cleanup pending (for example after a
+    /// cleanup error or dropping a `Session` without a successful `disconnect`), the
+    /// host must keep the JVM and `jvm.dll` alive until that cleanup completes (or
+    /// process exit).
+    pub unsafe fn connect() -> Result<Session> {
+        let connection = match unsafe { jvm_link::Connection::connect_existing() } {
+            Ok(connection) => connection,
+            Err(jvm_link::Error::ConnectionFailed { source, connection }) => {
+                let root = map_jvm_error(*source);
+                if let Err(close_error) = connection.close() {
+                    return Err(BridgeError::Jvm {
+                        message: format!(
+                            "connect failed ({root}); cleanup also failed: {close_error}"
+                        ),
+                    });
+                }
+                return Err(root);
+            }
+            Err(error) => return Err(map_jvm_error(error)),
+        };
+
+        // Later tickets (MB-3 environment detection, MB-4 mapping cache) plug into this init pipeline.
+        Session::initialize(Backend::Jvm(connection), |_, _| Ok(()))
+    }
+}
+
+type ResourceCleanup = Box<dyn FnMut(&Backend) -> Result<()> + Send>;
+
+/// Owned Minecraft session backed by a borrowed `jvm-link` connection.
+pub struct Session {
+    lifecycle: Mutex<Lifecycle>,
+    backend: Backend,
+}
+
+struct Lifecycle {
+    state: SessionState,
+    active: usize,
+    disconnecting: bool,
+    /// Session-owned cleanup hooks released in reverse acquisition order before `close()`.
+    resources: InitResources,
+}
+
+struct InitGuard<'a> {
+    backend: &'a Backend,
+    resources: InitResources,
+    armed: bool,
+}
+
+impl Drop for InitGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.resources.release_best_effort(self.backend);
+            self.backend.close_on_drop();
+        }
+    }
+}
+
+impl Session {
+    pub(crate) fn initialize<F>(backend: Backend, init: F) -> Result<Self>
+    where
+        F: FnOnce(&Backend, &mut InitResources) -> Result<()>,
+    {
+        let mut guard = InitGuard {
+            backend: &backend,
+            resources: InitResources::default(),
+            armed: true,
+        };
+        if let Err(error) = init(guard.backend, &mut guard.resources) {
+            let release_error = guard.resources.release_best_effort(guard.backend);
+            guard.armed = false;
+            let close_error = guard.backend.close().err();
+            return match (release_error, close_error) {
+                (None, None) => Err(error),
+                (Some(rel), None) => Err(BridgeError::Jvm {
+                    message: format!(
+                        "initialization failed ({error}); resource cleanup also failed: {rel}"
+                    ),
+                }),
+                (None, Some(cls)) => Err(BridgeError::Jvm {
+                    message: format!("initialization failed ({error}); cleanup also failed: {cls}"),
+                }),
+                (Some(rel), Some(cls)) => Err(BridgeError::Jvm {
+                    message: format!(
+                        "initialization failed ({error}); resource cleanup failed ({rel}); close failed: {cls}"
+                    ),
+                }),
+            };
+        }
+        guard.armed = false;
+        let resources = std::mem::take(&mut guard.resources);
+        drop(guard);
+        Ok(Self {
+            backend,
+            lifecycle: Mutex::new(Lifecycle {
+                state: SessionState::Connected,
+                active: 0,
+                disconnecting: false,
+                resources,
+            }),
+        })
+    }
+
+    /// Current lifecycle state of this session.
+    pub fn state(&self) -> SessionState {
+        self.lock().state
+    }
+
+    /// Returns `true` only while the session is [`SessionState::Connected`].
+    pub fn is_connected(&self) -> bool {
+        self.state() == SessionState::Connected
+    }
+
+    /// Releases session-owned resources and closes the borrowed `jvm-link` connection.
+    ///
+    /// Idempotent once [`SessionState::Disconnected`]. If an operation or another
+    /// disconnect is in flight, a resource fails to release, or `jvm-link` cleanup fails,
+    /// the session stays in [`SessionState::Disconnecting`] and `disconnect` may be retried.
+    ///
+    /// Later operations on this session return [`BridgeError::Disconnected`].
+    /// To reconnect, call [`Bridge::connect`] explicitly.
+    pub fn disconnect(&self) -> Result<()> {
+        let mut guard = {
+            let mut lifecycle = self.lock();
+            if lifecycle.state == SessionState::Disconnected {
+                return Ok(());
+            }
+            lifecycle.state = SessionState::Disconnecting;
+            if lifecycle.disconnecting {
+                return Err(BridgeError::Jvm {
+                    message: "session busy (disconnect already in progress)".to_owned(),
+                });
+            }
+            if lifecycle.active != 0 {
+                return Err(BridgeError::Jvm {
+                    message: format!("session busy ({} active operation(s))", lifecycle.active),
+                });
+            }
+            lifecycle.disconnecting = true;
+            DisconnectGuard {
+                session: self,
+                resources: std::mem::take(&mut lifecycle.resources),
+            }
+        };
+
+        // Release session resources (e.g. globals/caches) while the connection is still open.
+        guard.resources.release_retryable(&self.backend)?;
+
+        self.backend.close()?;
+        self.lock().state = SessionState::Disconnected;
+        Ok(())
+    }
+
+    /// Runs a crate-internal JNI operation inside a `jvm-link` scope while connected.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_env<T>(
+        &self,
+        operation: impl for<'local> FnOnce(&mut Env<'local>) -> jvm_link::Result<T>,
+    ) -> Result<T> {
+        let _guard = self.admit()?;
+        self.backend.with_env(operation)
+    }
+
+    fn admit(&self) -> Result<OperationGuard<'_>> {
+        let mut lifecycle = self.lock();
+        if lifecycle.state != SessionState::Connected {
+            return Err(BridgeError::Disconnected);
+        }
+        lifecycle.active += 1;
+        Ok(OperationGuard(self))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Lifecycle> {
+        self.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct OperationGuard<'a>(&'a Session);
+
+impl Drop for OperationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().active -= 1;
+    }
+}
+
+struct DisconnectGuard<'a> {
+    session: &'a Session,
+    resources: InitResources,
+}
+
+impl Drop for DisconnectGuard<'_> {
+    fn drop(&mut self) {
+        let mut lifecycle = self.session.lock();
+        if !self.resources.items.is_empty() {
+            lifecycle.resources.items.append(&mut self.resources.items);
+        }
+        lifecycle.disconnecting = false;
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let lifecycle = self.lifecycle.get_mut().unwrap_or_else(|e| e.into_inner());
+        if lifecycle.state == SessionState::Disconnected {
+            return;
+        }
+        lifecycle.state = SessionState::Disconnecting;
+        let mut guard = InitGuard {
+            backend: &self.backend,
+            resources: std::mem::take(&mut lifecycle.resources),
+            armed: true,
+        };
+        let _ = guard.resources.release_best_effort(guard.backend);
+        guard.armed = false;
+        guard.backend.close_on_drop();
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("state", &self.state())
+            .finish()
+    }
+}
+
+/// Tracks resources acquired during partial initialization so failures roll them back in LIFO order.
+#[derive(Default)]
+pub(crate) struct InitResources {
+    items: Vec<ResourceCleanup>,
+}
+
+impl InitResources {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn push(&mut self, release: impl FnMut(&Backend) -> Result<()> + Send + 'static) {
+        self.items.push(Box::new(release));
+    }
+
+    /// Releases resources in LIFO order, keeping any failed resource and remaining ones for retry.
+    fn release_retryable(&mut self, backend: &Backend) -> Result<()> {
+        while let Some(mut release) = self.items.pop() {
+            if let Err(error) = release(backend) {
+                self.items.push(release);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Best-effort LIFO release for failed initialization (no `Session` exists to retry).
+    fn release_best_effort(&mut self, backend: &Backend) -> Option<BridgeError> {
+        let mut first_error = None;
+        while let Some(mut release) = self.items.pop() {
+            if let Err(error) = release(backend)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        first_error
+    }
+}
+
+pub(crate) enum Backend {
+    Jvm(jvm_link::Connection),
+    #[cfg(test)]
+    Fake(tests::FakeBackend),
+}
+
+impl Backend {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_env<T>(
+        &self,
+        operation: impl for<'local> FnOnce(&mut Env<'local>) -> jvm_link::Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Jvm(connection) => match connection.with_env(|env| {
+                let outcome = operation(env);
+                if let Some(throwable) = env.exception_occurred() {
+                    env.exception_clear();
+                    let (class, message) = describe_throwable(env, &throwable);
+                    return Ok(Err(BridgeError::Java { class, message }));
+                }
+                Ok(outcome.map_err(map_jvm_error))
+            }) {
+                Ok(result) => result,
+                Err(error) => Err(map_jvm_error(error)),
+            },
+            #[cfg(test)]
+            Self::Fake(_) => Err(BridgeError::Jvm {
+                message: "fake backend cannot run JNI operations".to_owned(),
+            }),
+        }
+    }
+
+    fn close(&self) -> Result<()> {
+        match self {
+            Self::Jvm(connection) => connection.close().map_err(map_jvm_error),
+            #[cfg(test)]
+            Self::Fake(fake) => fake.close(),
+        }
+    }
+
+    /// Drop-time cleanup: for `Jvm`, let `jvm_link::Connection::drop` run instead of
+    /// calling `close()`, which would consume and discard any retained unwind cleanup error.
+    fn close_on_drop(&self) {
+        match self {
+            Self::Jvm(_) => {}
+            #[cfg(test)]
+            Self::Fake(fake) => {
+                let _ = fake.close();
+            }
+        }
+    }
+}
+
+fn map_jvm_error(error: jvm_link::Error) -> BridgeError {
+    match error {
+        jvm_link::Error::Closing | jvm_link::Error::Closed => BridgeError::Disconnected,
+        // shortcut: only reachable if jvm-link itself throws outside Backend::with_env
+        // (e.g. connect_existing validation), where no open jvm-link scope exists to inspect
+        // or delete the Global<JThrowable>; upgrade if jvm-link returns owned exception info.
+        jvm_link::Error::JavaException { .. } => BridgeError::Java {
+            class: "java.lang.Throwable".to_owned(),
+            message: None,
+        },
+        other => BridgeError::Jvm {
+            message: other.to_string(),
+        },
+    }
+}
+
+fn describe_throwable(
+    env: &mut Env<'_>,
+    throwable: &jni::objects::JThrowable<'_>,
+) -> (String, Option<String>) {
+    let class = env
+        .get_object_class(throwable)
+        .and_then(|cls| cls.get_name(env))
+        .and_then(|name| name.try_to_string(env))
+        .unwrap_or_else(|_| {
+            env.exception_clear();
+            "java.lang.Throwable".to_owned()
+        });
+    let message = throwable
+        .get_message(env)
+        .and_then(|msg| (!msg.is_null()).then(|| msg.try_to_string(env)).transpose())
+        .unwrap_or_else(|_| {
+            env.exception_clear();
+            None
+        });
+    (class, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    pub(crate) struct FakeBackend {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        close_failures_remaining: AtomicUsize,
+        closed: AtomicBool,
+    }
+
+    impl FakeBackend {
+        fn new(events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            Self {
+                events,
+                close_failures_remaining: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn with_close_failures(events: Arc<Mutex<Vec<&'static str>>>, failures: usize) -> Self {
+            Self {
+                events,
+                close_failures_remaining: AtomicUsize::new(failures),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        pub(super) fn close(&self) -> Result<()> {
+            if self.closed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let remaining = self.close_failures_remaining.load(Ordering::SeqCst);
+            if remaining > 0 {
+                self.close_failures_remaining
+                    .store(remaining - 1, Ordering::SeqCst);
+                self.events.lock().unwrap().push("close_err");
+                return Err(BridgeError::Jvm {
+                    message: "cleanup pending".to_owned(),
+                });
+            }
+            self.closed.store(true, Ordering::SeqCst);
+            self.events.lock().unwrap().push("close_ok");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn session_is_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<Session>();
+        check::<BridgeError>();
+    }
+
+    #[test]
+    fn connect_without_host_jvm_fails_without_creating_vm() {
+        let err = unsafe { Bridge::connect() }.unwrap_err();
+        assert!(matches!(err, BridgeError::Jvm { .. }));
+    }
+
+    #[test]
+    fn successful_init_and_idempotent_disconnect_release_resources_before_close() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+        let e2 = events.clone();
+
+        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+            r.push(move |_| {
+                e1.lock().unwrap().push("release_1");
+                Ok(())
+            });
+            r.push(move |_| {
+                e2.lock().unwrap().push("release_2");
+                Ok(())
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(session.state(), SessionState::Connected);
+        assert!(session.is_connected());
+        assert!(session.admit().is_ok());
+
+        session.disconnect().unwrap();
+        assert_eq!(session.state(), SessionState::Disconnected);
+        assert!(!session.is_connected());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release_2", "release_1", "close_ok"]
+        );
+
+        // Idempotent disconnect and no false usability afterwards.
+        session.disconnect().unwrap();
+        assert!(matches!(
+            session.with_env(|_| Ok(())),
+            Err(BridgeError::Disconnected)
+        ));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release_2", "release_1", "close_ok"]
+        );
+    }
+
+    #[test]
+    fn partial_init_failure_cleans_up_acquired_resources_and_closes_connection() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+        let e2 = events.clone();
+
+        let result = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+            r.push(move |_| {
+                e1.lock().unwrap().push("release_1");
+                Ok(())
+            });
+            r.push(move |_| {
+                e2.lock().unwrap().push("release_2");
+                Ok(())
+            });
+            Err(BridgeError::Java {
+                class: "java.lang.ClassNotFoundException".to_owned(),
+                message: Some("net.minecraft.client.Minecraft".to_owned()),
+            })
+        });
+
+        assert!(matches!(
+            result,
+            Err(BridgeError::Java { ref class, .. }) if class == "java.lang.ClassNotFoundException"
+        ));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release_2", "release_1", "close_ok"]
+        );
+    }
+
+    #[test]
+    fn partial_init_panic_cleans_up_acquired_resources_and_closes_connection() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+        let e2 = events.clone();
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _ =
+                Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                    r.push(move |_| {
+                        e1.lock().unwrap().push("release_1");
+                        Ok(())
+                    });
+                    r.push(move |_| {
+                        e2.lock().unwrap().push("release_2");
+                        Ok(())
+                    });
+                    panic!("unexpected init panic");
+                });
+        });
+
+        assert!(panicked.is_err());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release_2", "release_1", "close_ok"]
+        );
+    }
+
+    #[test]
+    fn partial_init_failure_surfaces_close_cleanup_error() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+
+        let err = Session::initialize(
+            Backend::Fake(FakeBackend::with_close_failures(events.clone(), 1)),
+            |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
+                });
+                Err(BridgeError::Jvm {
+                    message: "step failed".to_owned(),
+                })
+            },
+        )
+        .unwrap_err();
+
+        match err {
+            BridgeError::Jvm { message } => {
+                assert!(message.contains("step failed"), "{message}");
+                assert!(message.contains("cleanup pending"), "{message}");
+            }
+            other => panic!("expected combined Jvm error, got {other:?}"),
+        }
+        assert_eq!(*events.lock().unwrap(), vec!["release_1", "close_err"]);
+    }
+
+    #[test]
+    fn partial_init_failure_surfaces_resource_cleanup_error_after_releasing_earlier_resources() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+        let e2 = events.clone();
+
+        let err = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+            r.push(move |_| {
+                e1.lock().unwrap().push("release_1");
+                Ok(())
+            });
+            r.push(move |_| {
+                e2.lock().unwrap().push("release_2_err");
+                Err(BridgeError::Jvm {
+                    message: "release 2 failed".to_owned(),
+                })
+            });
+            Err(BridgeError::Jvm {
+                message: "step failed".to_owned(),
+            })
+        })
+        .unwrap_err();
+
+        match err {
+            BridgeError::Jvm { message } => {
+                assert!(message.contains("step failed"), "{message}");
+                assert!(message.contains("release 2 failed"), "{message}");
+            }
+            other => panic!("expected combined Jvm error, got {other:?}"),
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release_2_err", "release_1", "close_ok"]
+        );
+    }
+
+    #[test]
+    fn disconnect_while_busy_rejects_new_ops_and_retries_cleanly() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+
+        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+            r.push(move |_| {
+                e1.lock().unwrap().push("release_1");
+                Ok(())
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        let active = session.admit().unwrap();
+        assert!(matches!(session.disconnect(), Err(BridgeError::Jvm { .. })));
+        assert_eq!(session.state(), SessionState::Disconnecting);
+        assert!(!session.is_connected());
+        assert!(matches!(
+            session.with_env(|_| Ok(())),
+            Err(BridgeError::Disconnected)
+        ));
+        // Resources must not be released while an operation is still in flight.
+        assert!(events.lock().unwrap().is_empty());
+
+        drop(active);
+        session.disconnect().unwrap();
+        assert_eq!(session.state(), SessionState::Disconnected);
+        assert_eq!(*events.lock().unwrap(), vec!["release_1", "close_ok"]);
+    }
+
+    #[test]
+    fn concurrent_disconnect_does_not_close_before_resources_finish_releasing() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+
+        let e_release = events.clone();
+        let b_entered = entered.clone();
+        let b_proceed = proceed.clone();
+
+        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+            r.push(move |_| {
+                b_entered.wait();
+                b_proceed.wait();
+                e_release.lock().unwrap().push("release_done");
+                Ok(())
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        std::thread::scope(|threads| {
+            let s = &session;
+            threads.spawn(move || s.disconnect().unwrap());
+
+            // Wait until the first disconnect is mid-way through releasing resources.
+            entered.wait();
+            let err = session.disconnect().unwrap_err();
+            assert!(matches!(err, BridgeError::Jvm { .. }));
+            assert_eq!(session.state(), SessionState::Disconnecting);
+            assert!(events.lock().unwrap().is_empty());
+            proceed.wait();
+        });
+
+        assert_eq!(session.state(), SessionState::Disconnected);
+        assert_eq!(*events.lock().unwrap(), vec!["release_done", "close_ok"]);
+    }
+
+    #[test]
+    fn disconnect_retry_after_resource_cleanup_failure_retries_failed_and_remaining_resources() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+        let e2 = events.clone();
+        let mut fail_once = true;
+
+        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+            r.push(move |_| {
+                e1.lock().unwrap().push("release_1");
+                Ok(())
+            });
+            r.push(move |_| {
+                if fail_once {
+                    fail_once = false;
+                    e2.lock().unwrap().push("release_2_err");
+                    return Err(BridgeError::Jvm {
+                        message: "transient release failure".to_owned(),
+                    });
+                }
+                e2.lock().unwrap().push("release_2_ok");
+                Ok(())
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(matches!(session.disconnect(), Err(BridgeError::Jvm { .. })));
+        assert_eq!(session.state(), SessionState::Disconnecting);
+        assert!(!session.is_connected());
+        assert!(matches!(
+            session.with_env(|_| Ok(())),
+            Err(BridgeError::Disconnected)
+        ));
+        // Close must not run until resource cleanup succeeds.
+        assert_eq!(*events.lock().unwrap(), vec!["release_2_err"]);
+
+        session.disconnect().unwrap();
+        assert_eq!(session.state(), SessionState::Disconnected);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release_2_err", "release_2_ok", "release_1", "close_ok"]
+        );
+    }
+
+    #[test]
+    fn disconnect_retry_after_close_failure_keeps_session_unusable() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+
+        let session = Session::initialize(
+            Backend::Fake(FakeBackend::with_close_failures(events.clone(), 1)),
+            |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
+                });
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(session.disconnect(), Err(BridgeError::Jvm { .. })));
+        assert_eq!(session.state(), SessionState::Disconnecting);
+        assert!(!session.is_connected());
+        assert!(matches!(
+            session.with_env(|_| Ok(())),
+            Err(BridgeError::Disconnected)
+        ));
+
+        session.disconnect().unwrap();
+        assert_eq!(session.state(), SessionState::Disconnected);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release_1", "close_err", "close_ok"]
+        );
+    }
+
+    #[test]
+    fn explicit_reconnection_creates_new_session_leaving_old_disconnected() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let connect = |ev: Arc<Mutex<Vec<&'static str>>>| {
+            Session::initialize(Backend::Fake(FakeBackend::new(ev)), |_, _| Ok(()))
+        };
+
+        let first = connect(events.clone()).unwrap();
+        first.disconnect().unwrap();
+        assert_eq!(first.state(), SessionState::Disconnected);
+
+        let second = connect(events.clone()).unwrap();
+        assert_eq!(second.state(), SessionState::Connected);
+        // Old session stays permanently disconnected after explicit reconnection.
+        assert_eq!(first.state(), SessionState::Disconnected);
+        assert!(matches!(
+            first.with_env(|_| Ok(())),
+            Err(BridgeError::Disconnected)
+        ));
+
+        second.disconnect().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["close_ok", "close_ok"]);
+    }
+
+    #[test]
+    fn drop_releases_resources_and_closes_connection() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+        {
+            let _session =
+                Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                    r.push(move |_| {
+                        e1.lock().unwrap().push("release_1");
+                        Ok(())
+                    });
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(*events.lock().unwrap(), vec!["release_1", "close_ok"]);
+    }
+
+    #[test]
+    fn drop_releases_remaining_resources_and_closes_even_when_one_cleanup_fails() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+        let e2 = events.clone();
+        {
+            let _session =
+                Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                    r.push(move |_| {
+                        e1.lock().unwrap().push("release_1");
+                        Ok(())
+                    });
+                    r.push(move |_| {
+                        e2.lock().unwrap().push("release_2_err");
+                        Err(BridgeError::Jvm {
+                            message: "cleanup 2 failed".to_owned(),
+                        })
+                    });
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release_2_err", "release_1", "close_ok"]
+        );
+    }
+
+    #[test]
+    fn cleanup_panic_during_disconnect_preserves_remaining_resources_for_retry() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+
+        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+            r.push(move |_| {
+                e1.lock().unwrap().push("release_1");
+                Ok(())
+            });
+            r.push(|_| panic!("cleanup 2 panicked"));
+            Ok(())
+        })
+        .unwrap();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = session.disconnect();
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(session.state(), SessionState::Disconnecting);
+        assert!(events.lock().unwrap().is_empty());
+
+        session.disconnect().unwrap();
+        assert_eq!(session.state(), SessionState::Disconnected);
+        assert_eq!(*events.lock().unwrap(), vec!["release_1", "close_ok"]);
+    }
+
+    #[test]
+    fn cleanup_panic_during_init_rollback_still_releases_earlier_resources() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _ =
+                Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                    r.push(move |_| {
+                        e1.lock().unwrap().push("release_1");
+                        Ok(())
+                    });
+                    r.push(|_| panic!("cleanup 2 panicked"));
+                    Err(BridgeError::Jvm {
+                        message: "step failed".to_owned(),
+                    })
+                });
+        });
+
+        assert!(panicked.is_err());
+        assert_eq!(*events.lock().unwrap(), vec!["release_1", "close_ok"]);
+    }
+}

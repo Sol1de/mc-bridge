@@ -1,0 +1,15 @@
+[package]
+name = "mc-bridge-session-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+mc-bridge = { path = "../.." }
+jvm-link = "0.1.0"
+jni = { version = "=0.22.4", default-features = false }
