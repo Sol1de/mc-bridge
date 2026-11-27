@@ -33,3 +33,4 @@ The API catalog lives in [spec/](spec/), in reading order:
 
 13. [integration/contracts.md](spec/integration/contracts.md) — jvm-link and mc-mappings contracts, bootstrap, external members
 14. [integration/symbols.md](spec/integration/symbols.md) — appendix of every mc-mappings symbol the catalog uses
+15. [integration/hook-proof.md](spec/integration/hook-proof.md) — Java 21 proof for game-thread dispatch, ticks and hook lifecycle

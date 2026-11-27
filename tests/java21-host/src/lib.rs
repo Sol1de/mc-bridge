@@ -21,6 +21,8 @@ mod session;
 use environment::Environment;
 use error::{BridgeError, Result};
 
+mod hook_proof;
+
 fn parse_launcher(s: &str) -> Launcher {
     match s {
         "standard" => Launcher::Standard,

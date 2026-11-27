@@ -1,0 +1,221 @@
+use jni::{jni_sig, jni_str, sys};
+use jvm_link::Connection;
+use mc_mappings::{Dataset, ResolveError};
+use std::{
+    cell::RefCell,
+    fmt::Write,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI32, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+
+thread_local! {
+    static CALLBACKS: RefCell<Option<Arc<Connection>>> = const { RefCell::new(None) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_HookHost_openCallbacks(
+    _: *mut sys::JNIEnv,
+    _: sys::jclass,
+) -> sys::jboolean {
+    CALLBACKS.with_borrow_mut(|slot| {
+        if slot.is_some() {
+            return false.into();
+        }
+        match unsafe { Connection::connect_existing() } {
+            Ok(connection) => {
+                *slot = Some(Arc::new(connection));
+                true.into()
+            }
+            Err(error) => {
+                eprintln!("open callback connection: {error}");
+                false.into()
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_HookHost_closeCallbacks(
+    _: *mut sys::JNIEnv,
+    _: sys::jclass,
+) -> sys::jboolean {
+    CALLBACKS.with_borrow_mut(|slot| {
+        if let Some(connection) = slot.as_ref() {
+            if let Err(error) = connection.close() {
+                eprintln!("close callback connection: {error}");
+                return false.into();
+            }
+            slot.take();
+        }
+        true.into()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_HookHost_nativeHook(_: *mut sys::JNIEnv, _: sys::jclass) -> sys::jint {
+    CALLBACKS
+        .with_borrow(Clone::clone)
+        .map_or(-1, |connection| inline(&connection).unwrap_or(-1))
+}
+
+fn mapping_plan() -> String {
+    let dataset = Dataset::minecraft_v1().unwrap();
+    let mut plan = String::new();
+    for configuration in &dataset.configurations {
+        let version = &configuration.minecraft_version;
+        let selection = dataset
+            .select(version, configuration.launcher, configuration.loader)
+            .unwrap();
+        writeln!(
+            plan,
+            "{} {} {}",
+            version,
+            configuration.launcher.as_str(),
+            configuration.loader.as_str()
+        )
+        .unwrap();
+        for (key, symbol) in [
+            ("same", "blockable_event_loop.is_same_thread"),
+            ("execute", "blockable_event_loop.execute"),
+            ("tick", "client.tick"),
+            ("pre", "local_player.send_position"),
+            ("frame", "game_renderer.pick"),
+            ("motion", "client_packet_listener.handle_set_entity_motion"),
+            ("teleport", "client_packet_listener.handle_teleport_entity"),
+            ("move", "client_packet_listener.handle_move_entity"),
+            ("sync", "client_packet_listener.handle_entity_position_sync"),
+            ("send", "client_packet_listener.send"),
+        ] {
+            let method = match selection.method(&format!("minecraft.{symbol}").parse().unwrap()) {
+                Ok(method) => method,
+                Err(ResolveError::AbsentInVersion { .. }) if key == "sync" && version == "1.21" => {
+                    continue;
+                }
+                Err(error) => panic!("{version} {symbol}: {error}"),
+            };
+            assert!(!method.is_static);
+            writeln!(
+                plan,
+                "{key} {} {} {}",
+                method.owner, method.runtime_name, method.descriptor
+            )
+            .unwrap();
+        }
+        for (key, symbol) in [
+            ("listener", "client_packet_listener"),
+            ("outgoing", "move_player_packet"),
+        ] {
+            let class = selection
+                .class(&format!("minecraft.{symbol}").parse().unwrap())
+                .unwrap();
+            writeln!(plan, "{key} {}", class.runtime_name).unwrap();
+        }
+        plan.push('\n');
+    }
+    plan
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_HookHost_mappingPlan(
+    raw: *mut sys::JNIEnv,
+    _: sys::jclass,
+) -> sys::jstring {
+    let mut env = unsafe { jni::EnvUnowned::from_raw(raw) };
+    match env
+        .with_env(|env| -> jni::errors::Result<_> {
+            Ok(env.new_string(mapping_plan())?.into_raw())
+        })
+        .into_outcome()
+    {
+        jni::Outcome::Ok(plan) => plan,
+        jni::Outcome::Err(error) => {
+            eprintln!("hook plan: {error}");
+            std::ptr::null_mut()
+        }
+        jni::Outcome::Panic(_) => std::ptr::null_mut(),
+    }
+}
+
+struct Job {
+    id: i32,
+    connection: Arc<Connection>,
+    sender: mpsc::Sender<i32>,
+    submitter: thread::ThreadId,
+}
+static JOB: Mutex<Option<Job>> = Mutex::new(None);
+static NEXT_JOB: AtomicI32 = AtomicI32::new(1);
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_HookHost_nativeRoundTrip(
+    _: *mut sys::JNIEnv,
+    _: sys::jclass,
+) -> sys::jint {
+    let result = thread::spawn(|| -> jvm_link::Result<i32> {
+        let connection = Arc::new(unsafe { Connection::connect_existing()? });
+        let (send, receive) = mpsc::channel();
+        let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+        *JOB.lock().unwrap() = Some(Job {
+            id,
+            connection: connection.clone(),
+            sender: send,
+            submitter: thread::current().id(),
+        });
+        let submitted = connection.with_env(|env| {
+            env.call_static_method(
+                jni_str!("HookHost"),
+                jni_str!("submit"),
+                jni_sig!("(I)V"),
+                &[id.into()],
+            )?;
+            Ok(())
+        });
+        let value = submitted.map(|()| receive.recv_timeout(Duration::from_secs(5)).unwrap_or(-1));
+        JOB.lock().unwrap().take();
+        connection.close()?;
+        value
+    })
+    .join();
+    match result {
+        Ok(Ok(value)) => value,
+        failure => {
+            eprintln!("native round trip: {failure:?}");
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_HookHost_completeNative(
+    _: *mut sys::JNIEnv,
+    _: sys::jclass,
+    id: sys::jint,
+) {
+    let job = {
+        let mut slot = JOB.lock().unwrap();
+        if !slot.as_ref().is_some_and(|job| job.id == id) {
+            return;
+        }
+        slot.take().unwrap()
+    };
+    if thread::current().id() != job.submitter {
+        let _ = job.sender.send(inline(&job.connection).unwrap_or(-1));
+    }
+}
+
+fn inline(connection: &Connection) -> jvm_link::Result<i32> {
+    connection.with_env(|env| {
+        Ok(env
+            .call_static_method(
+                jni_str!("HookHost"),
+                jni_str!("inline"),
+                jni_sig!("()I"),
+                &[],
+            )?
+            .i()?)
+    })
+}
