@@ -1,6 +1,10 @@
-use crate::{BridgeError, Result};
-use jvm_link::jni::{self, Env};
-use std::sync::{Mutex, MutexGuard};
+use crate::{BridgeError, Environment, Result, environment};
+use jvm_link::jni::{
+    self, Env,
+    objects::{JClass, JObject},
+    refs::Global,
+};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Connection lifecycle state of a [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +21,9 @@ pub enum SessionState {
 pub struct Bridge;
 
 impl Bridge {
-    /// Borrows the existing Java 21 host JVM through `jvm-link` and opens a [`Session`].
+    /// Borrows the existing Java 21 host JVM through `jvm-link`, detects the Minecraft
+    /// environment, selects the matching `mc-mappings` profile, proves `minecraft.client`
+    /// loads from the game classloader, and opens a [`Session`].
     ///
     /// Never creates or destroys a JVM, and never installs a parallel attach mechanism.
     /// On partial initialization failure, any already-acquired session resources and the
@@ -50,17 +56,72 @@ impl Bridge {
             Err(error) => return Err(map_jvm_error(error)),
         };
 
-        // Later tickets (MB-3 environment detection, MB-4 mapping cache) plug into this init pipeline.
-        Session::initialize(Backend::Jvm(connection), |_, _| Ok(()))
+        // Later tickets (MB-4 mapping cache) plug into this init pipeline after environment detection.
+        Session::initialize(Backend::Jvm(connection), |backend, resources| {
+            let detected = backend.with_env(|env| Ok(environment::detect_and_prove(env)))??;
+            Ok(SessionContext::from_detected(detected, resources))
+        })
     }
 }
 
 type ResourceCleanup = Box<dyn FnMut(&Backend) -> Result<()> + Send>;
 
+pub(crate) struct SessionContext {
+    environment: Environment,
+    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
+    selection: Option<mc_mappings::Selection<'static>>,
+    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
+    game_class_loader: Arc<Mutex<Option<Global<JObject<'static>>>>>,
+}
+
+impl SessionContext {
+    fn from_detected(detected: environment::DetectedSession, resources: &mut InitResources) -> Self {
+        let game_class_loader = Arc::new(Mutex::new(Some(detected.game_class_loader)));
+        let cl_for_cleanup = game_class_loader.clone();
+        resources.push(move |backend| {
+            if cl_for_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            {
+                return Ok(());
+            }
+            // Drop the Global inside a jvm-link scope so native threads do not attach via jni.
+            backend.with_env(|_| {
+                let global = cl_for_cleanup
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                drop(global);
+                Ok(())
+            })
+        });
+        Self {
+            environment: detected.environment,
+            selection: Some(detected.selection),
+            game_class_loader,
+        }
+    }
+
+    #[cfg(test)]
+    fn fake() -> Self {
+        Self {
+            environment: Environment {
+                minecraft_version: "1.21".to_owned(),
+                launcher: mc_mappings::Launcher::Standard,
+                loader: mc_mappings::Loader::None,
+            },
+            selection: None,
+            game_class_loader: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
 /// Owned Minecraft session backed by a borrowed `jvm-link` connection.
 pub struct Session {
     lifecycle: Mutex<Lifecycle>,
     backend: Backend,
+    context: SessionContext,
 }
 
 struct Lifecycle {
@@ -89,39 +150,45 @@ impl Drop for InitGuard<'_> {
 impl Session {
     pub(crate) fn initialize<F>(backend: Backend, init: F) -> Result<Self>
     where
-        F: FnOnce(&Backend, &mut InitResources) -> Result<()>,
+        F: FnOnce(&Backend, &mut InitResources) -> Result<SessionContext>,
     {
         let mut guard = InitGuard {
             backend: &backend,
             resources: InitResources::default(),
             armed: true,
         };
-        if let Err(error) = init(guard.backend, &mut guard.resources) {
-            let release_error = guard.resources.release_best_effort(guard.backend);
-            guard.armed = false;
-            let close_error = guard.backend.close().err();
-            return match (release_error, close_error) {
-                (None, None) => Err(error),
-                (Some(rel), None) => Err(BridgeError::Jvm {
-                    message: format!(
-                        "initialization failed ({error}); resource cleanup also failed: {rel}"
-                    ),
-                }),
-                (None, Some(cls)) => Err(BridgeError::Jvm {
-                    message: format!("initialization failed ({error}); cleanup also failed: {cls}"),
-                }),
-                (Some(rel), Some(cls)) => Err(BridgeError::Jvm {
-                    message: format!(
-                        "initialization failed ({error}); resource cleanup failed ({rel}); close failed: {cls}"
-                    ),
-                }),
-            };
-        }
+        let context = match init(guard.backend, &mut guard.resources) {
+            Ok(context) => context,
+            Err(error) => {
+                let release_error = guard.resources.release_best_effort(guard.backend);
+                guard.armed = false;
+                let close_error = guard.backend.close().err();
+                return match (release_error, close_error) {
+                    (None, None) => Err(error),
+                    (Some(rel), None) => Err(BridgeError::Jvm {
+                        message: format!(
+                            "initialization failed ({error}); resource cleanup also failed: {rel}"
+                        ),
+                    }),
+                    (None, Some(cls)) => Err(BridgeError::Jvm {
+                        message: format!(
+                            "initialization failed ({error}); cleanup also failed: {cls}"
+                        ),
+                    }),
+                    (Some(rel), Some(cls)) => Err(BridgeError::Jvm {
+                        message: format!(
+                            "initialization failed ({error}); resource cleanup failed ({rel}); close failed: {cls}"
+                        ),
+                    }),
+                };
+            }
+        };
         guard.armed = false;
         let resources = std::mem::take(&mut guard.resources);
         drop(guard);
         Ok(Self {
             backend,
+            context,
             lifecycle: Mutex::new(Lifecycle {
                 state: SessionState::Connected,
                 active: 0,
@@ -129,6 +196,17 @@ impl Session {
                 resources,
             }),
         })
+    }
+
+    /// Detected Minecraft environment for this session (local metadata, no game call).
+    pub fn environment(&self) -> &Environment {
+        &self.context.environment
+    }
+
+    /// Selected `mc-mappings` profile for this session.
+    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
+    pub(crate) fn selection(&self) -> Option<mc_mappings::Selection<'static>> {
+        self.context.selection
     }
 
     /// Current lifecycle state of this session.
@@ -191,6 +269,46 @@ impl Session {
         self.backend.with_env(operation)
     }
 
+    /// Runs a crate-internal JNI operation with a local reference to the discovered game
+    /// `ClassLoader`, usable from both Java and native threads.
+    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
+    pub(crate) fn with_game_class_loader<T>(
+        &self,
+        operation: impl for<'local> FnOnce(&mut Env<'local>, &JObject<'local>) -> jvm_link::Result<T>,
+    ) -> Result<T> {
+        let _guard = self.admit()?;
+        self.backend.with_env(|env| {
+            let local_loader = {
+                let slot = self
+                    .context
+                    .game_class_loader
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some(global) = slot.as_ref() else {
+                    return Err(jvm_link::Error::Closed);
+                };
+                env.new_local_ref(global)?
+            };
+            let result = operation(env, &local_loader);
+            env.delete_local_ref(local_loader);
+            result
+        })
+    }
+
+    /// Loads a class by slash-separated JVM internal name through the discovered game
+    /// classloader inside a JNI scope (works from unattached native threads).
+    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
+    pub(crate) fn with_loaded_class<T>(
+        &self,
+        internal_name: &str,
+        operation: impl for<'local> FnOnce(&mut Env<'local>, JClass<'local>) -> jvm_link::Result<T>,
+    ) -> Result<T> {
+        self.with_game_class_loader(|env, loader| {
+            let cls = environment::load_class(env, loader, internal_name)?;
+            operation(env, cls)
+        })
+    }
+
     fn admit(&self) -> Result<OperationGuard<'_>> {
         let mut lifecycle = self.lock();
         if lifecycle.state != SessionState::Connected {
@@ -250,6 +368,7 @@ impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("state", &self.state())
+            .field("environment", &self.context.environment)
             .finish()
     }
 }
@@ -360,7 +479,7 @@ fn map_jvm_error(error: jvm_link::Error) -> BridgeError {
     }
 }
 
-fn describe_throwable(
+pub(crate) fn describe_throwable(
     env: &mut Env<'_>,
     throwable: &jni::objects::JThrowable<'_>,
 ) -> (String, Option<String>) {
@@ -436,6 +555,7 @@ mod tests {
     fn session_is_send_and_sync() {
         fn check<T: Send + Sync>() {}
         check::<Session>();
+        check::<Environment>();
         check::<BridgeError>();
     }
 
@@ -460,12 +580,13 @@ mod tests {
                 e2.lock().unwrap().push("release_2");
                 Ok(())
             });
-            Ok(())
+            Ok(SessionContext::fake())
         })
         .unwrap();
 
         assert_eq!(session.state(), SessionState::Connected);
         assert!(session.is_connected());
+        assert_eq!(session.environment().minecraft_version, "1.21");
         assert!(session.admit().is_ok());
 
         session.disconnect().unwrap();
@@ -622,7 +743,7 @@ mod tests {
                 e1.lock().unwrap().push("release_1");
                 Ok(())
             });
-            Ok(())
+            Ok(SessionContext::fake())
         })
         .unwrap();
 
@@ -660,7 +781,7 @@ mod tests {
                 e_release.lock().unwrap().push("release_done");
                 Ok(())
             });
-            Ok(())
+            Ok(SessionContext::fake())
         })
         .unwrap();
 
@@ -704,7 +825,7 @@ mod tests {
                 e2.lock().unwrap().push("release_2_ok");
                 Ok(())
             });
-            Ok(())
+            Ok(SessionContext::fake())
         })
         .unwrap();
 
@@ -738,7 +859,7 @@ mod tests {
                     e1.lock().unwrap().push("release_1");
                     Ok(())
                 });
-                Ok(())
+                Ok(SessionContext::fake())
             },
         )
         .unwrap();
@@ -763,7 +884,9 @@ mod tests {
     fn explicit_reconnection_creates_new_session_leaving_old_disconnected() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let connect = |ev: Arc<Mutex<Vec<&'static str>>>| {
-            Session::initialize(Backend::Fake(FakeBackend::new(ev)), |_, _| Ok(()))
+            Session::initialize(Backend::Fake(FakeBackend::new(ev)), |_, _| {
+                Ok(SessionContext::fake())
+            })
         };
 
         let first = connect(events.clone()).unwrap();
@@ -794,7 +917,7 @@ mod tests {
                         e1.lock().unwrap().push("release_1");
                         Ok(())
                     });
-                    Ok(())
+                    Ok(SessionContext::fake())
                 })
                 .unwrap();
         }
@@ -819,7 +942,7 @@ mod tests {
                             message: "cleanup 2 failed".to_owned(),
                         })
                     });
-                    Ok(())
+                    Ok(SessionContext::fake())
                 })
                 .unwrap();
         }
@@ -840,7 +963,7 @@ mod tests {
                 Ok(())
             });
             r.push(|_| panic!("cleanup 2 panicked"));
-            Ok(())
+            Ok(SessionContext::fake())
         })
         .unwrap();
 

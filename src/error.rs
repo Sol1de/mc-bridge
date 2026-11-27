@@ -1,3 +1,4 @@
+use crate::Environment;
 use std::fmt;
 
 /// Result alias for mc-bridge operations.
@@ -9,6 +10,16 @@ pub type Result<T> = std::result::Result<T, BridgeError>;
 pub enum BridgeError {
     /// Session is closed, closing, or was never opened.
     Disconnected,
+    /// Running environment is unsupported, ambiguous, or failed bootstrap proof.
+    UnsupportedEnvironment {
+        detected: Option<Environment>,
+        reason: String,
+    },
+    /// `mc-mappings` resolution failure for a semantic identifier.
+    Mapping {
+        symbol: String,
+        source: mc_mappings::ResolveError,
+    },
     /// Java exception converted to its class name and optional message.
     Java {
         class: String,
@@ -22,6 +33,17 @@ impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Disconnected => f.write_str("session is disconnected"),
+            Self::UnsupportedEnvironment {
+                detected: Some(env),
+                reason,
+            } => write!(f, "unsupported environment ({env}): {reason}"),
+            Self::UnsupportedEnvironment {
+                detected: None,
+                reason,
+            } => write!(f, "unsupported environment: {reason}"),
+            Self::Mapping { symbol, source } => {
+                write!(f, "mapping error for {symbol}: {source}")
+            }
             Self::Java {
                 class,
                 message: Some(message),
@@ -35,4 +57,11 @@ impl fmt::Display for BridgeError {
     }
 }
 
-impl std::error::Error for BridgeError {}
+impl std::error::Error for BridgeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Mapping { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

@@ -1,16 +1,222 @@
-//! Technical Java 21 host adapter verifying mc-bridge's public session API and internal
-//! Java exception conversion on a real JVM under `-Xcheck:jni`.
-use jni::{jni_sig, jni_str};
-use mc_bridge::{Bridge, BridgeError as PublicBridgeError, SessionState};
+//! Technical Java 21 host adapter verifying mc-bridge's public session & environment API
+//! and internal classloader/exception handling on a real JVM under `-Xcheck:jni`.
+use jni::{jni_sig, jni_str, objects::JString};
+use mc_bridge::{
+    Bridge, BridgeError as PublicBridgeError, Environment as PublicEnvironment, Launcher, Loader,
+    SessionState,
+};
 
 // Compile internal modules unchanged (same pattern as jvm-link's technical host) so we can
-// verify `Session::with_env` and `describe_throwable` without exposing JNI in mc-bridge's API.
+// verify `Session::with_env`, `Session::with_loaded_class`, and `describe_throwable` without
+// exposing JNI or obfuscated names in mc-bridge's public API.
+#[path = "../../../src/environment.rs"]
+mod environment;
 #[path = "../../../src/error.rs"]
-mod internal_error;
+mod error;
 #[path = "../../../src/session.rs"]
-mod internal_session;
+mod session;
 
-use internal_error::{BridgeError, Result};
+use environment::Environment;
+use error::{BridgeError, Result};
+
+fn parse_launcher(s: &str) -> Launcher {
+    match s {
+        "standard" => Launcher::Standard,
+        "lunar" => Launcher::Lunar,
+        other => panic!("unexpected test launcher {other:?}"),
+    }
+}
+
+fn parse_loader(s: &str) -> Loader {
+    match s {
+        "none" => Loader::None,
+        "fabric" => Loader::Fabric,
+        "forge" => Loader::Forge,
+        other => panic!("unexpected test loader {other:?}"),
+    }
+}
+
+fn jstring_to_rust(raw_env: *mut jni::sys::JNIEnv, raw_str: jni::sys::jstring) -> String {
+    let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
+    match unowned
+        .with_env(|env| -> jni::errors::Result<String> {
+            let s = unsafe { JString::from_raw(env, raw_str) };
+            let out = s.try_to_string(env)?;
+            // Do not delete a caller-owned JNI argument reference.
+            let _ = s.into_raw();
+            Ok(out)
+        })
+        .into_outcome()
+    {
+        jni::Outcome::Ok(s) => s,
+        jni::Outcome::Err(e) => panic!("read Java string argument failed: {e}"),
+        jni::Outcome::Panic(p) => std::panic::resume_unwind(p),
+    }
+}
+
+fn exercise_detected_environment(
+    expected_version: &str,
+    expected_launcher: Launcher,
+    expected_loader: Loader,
+    extra_game_class: &str,
+) {
+    let expected = PublicEnvironment {
+        minecraft_version: expected_version.to_owned(),
+        launcher: expected_launcher,
+        loader: expected_loader,
+    };
+
+    // 1. Public API connect, environment inspection, and clean disconnect.
+    let pub_session = unsafe { Bridge::connect() }.expect("public Bridge::connect");
+    assert_eq!(pub_session.environment(), &expected);
+    assert_eq!(pub_session.state(), SessionState::Connected);
+    pub_session.disconnect().expect("public disconnect");
+
+    // 2. Internal session: verify discovered game classloader loads both minecraft.client and
+    // another game class from this thread (works for both Java and unattached native threads).
+    let internal = unsafe { session::Bridge::connect() }.expect("internal Bridge::connect");
+    assert_eq!(internal.environment().minecraft_version, expected_version);
+    assert_eq!(internal.environment().launcher, expected_launcher);
+    assert_eq!(internal.environment().loader, expected_loader);
+
+    let selection = internal.selection().expect("selection present");
+    let client_id: mc_mappings::ClassId = "minecraft.client".parse().unwrap();
+    let client_runtime = selection.class(&client_id).unwrap().runtime_name;
+    let loaded_client_name = internal
+        .with_loaded_class(client_runtime, |env, cls| {
+            let name = cls.get_name(env)?;
+            Ok(name.try_to_string(env)?)
+        })
+        .expect("load minecraft.client via game classloader");
+    assert_eq!(loaded_client_name, client_runtime.replace('/', "."));
+
+    let loaded_extra_name = internal
+        .with_loaded_class(extra_game_class, |env, cls| {
+            let name = cls.get_name(env)?;
+            Ok(name.try_to_string(env)?)
+        })
+        .expect("load extra game class via game classloader");
+    assert_eq!(loaded_extra_name, extra_game_class.replace('/', "."));
+
+    internal.disconnect().expect("internal disconnect");
+    assert!(matches!(
+        internal.with_loaded_class(extra_game_class, |_, _| Ok(())),
+        Err(BridgeError::Disconnected)
+    ));
+}
+
+/// # Safety
+/// Called only by `SessionHost` on its live Java 21 JVM.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_SessionHost_checkDetectedEnvironment(
+    raw_env: *mut jni::sys::JNIEnv,
+    _: jni::sys::jclass,
+    expected_version: jni::sys::jstring,
+    expected_launcher: jni::sys::jstring,
+    expected_loader: jni::sys::jstring,
+    extra_game_class: jni::sys::jstring,
+) -> jni::sys::jboolean {
+    let version = jstring_to_rust(raw_env, expected_version);
+    let launcher = parse_launcher(&jstring_to_rust(raw_env, expected_launcher));
+    let loader = parse_loader(&jstring_to_rust(raw_env, expected_loader));
+    let extra = jstring_to_rust(raw_env, extra_game_class);
+
+    let passed = std::panic::catch_unwind(|| {
+        // Java thread
+        exercise_detected_environment(&version, launcher, loader, &extra);
+
+        // Unattached native Rust thread
+        let v = version.clone();
+        let e = extra.clone();
+        std::thread::spawn(move || exercise_detected_environment(&v, launcher, loader, &e))
+            .join()
+            .expect("native thread environment detection panicked");
+    });
+    passed.is_ok()
+}
+
+fn exercise_unsupported_environment(
+    expect_detected: bool,
+    expected_version: &str,
+    expected_launcher: Option<Launcher>,
+    expected_loader: Option<Loader>,
+    expected_reason_substr: &str,
+    forbidden_reason_substr: &str,
+) {
+    let err = unsafe { Bridge::connect() }.expect_err("unsupported environment must fail");
+    match err {
+        PublicBridgeError::UnsupportedEnvironment { detected, reason } => {
+            if expect_detected {
+                let env = detected.expect("expected Some(Environment) in UnsupportedEnvironment");
+                assert_eq!(env.minecraft_version, expected_version);
+                assert_eq!(env.launcher, expected_launcher.unwrap());
+                assert_eq!(env.loader, expected_loader.unwrap());
+            } else {
+                assert!(
+                    detected.is_none(),
+                    "expected None detected environment, got {detected:?} ({reason})"
+                );
+            }
+            if !expected_reason_substr.is_empty() {
+                assert!(
+                    reason.contains(expected_reason_substr),
+                    "reason {reason:?} did not contain {expected_reason_substr:?}"
+                );
+            }
+            if !forbidden_reason_substr.is_empty() {
+                assert!(
+                    !reason.contains(forbidden_reason_substr),
+                    "reason {reason:?} leaked forbidden substring {forbidden_reason_substr:?}"
+                );
+            }
+        }
+        other => panic!("expected UnsupportedEnvironment, got {other:?}"),
+    }
+}
+
+/// # Safety
+/// Called only by `SessionHost` on its live Java 21 JVM.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_SessionHost_checkUnsupportedEnvironment(
+    raw_env: *mut jni::sys::JNIEnv,
+    _: jni::sys::jclass,
+    expect_detected: jni::sys::jboolean,
+    expected_version: jni::sys::jstring,
+    expected_launcher: jni::sys::jstring,
+    expected_loader: jni::sys::jstring,
+    expected_reason_substr: jni::sys::jstring,
+    forbidden_reason_substr: jni::sys::jstring,
+) -> jni::sys::jboolean {
+    let expect_det = expect_detected;
+    let version = jstring_to_rust(raw_env, expected_version);
+    let launcher_str = jstring_to_rust(raw_env, expected_launcher);
+    let loader_str = jstring_to_rust(raw_env, expected_loader);
+    let launcher = (!launcher_str.is_empty()).then(|| parse_launcher(&launcher_str));
+    let loader = (!loader_str.is_empty()).then(|| parse_loader(&loader_str));
+    let expected_sub = jstring_to_rust(raw_env, expected_reason_substr);
+    let forbidden_sub = jstring_to_rust(raw_env, forbidden_reason_substr);
+
+    let passed = std::panic::catch_unwind(|| {
+        exercise_unsupported_environment(
+            expect_det,
+            &version,
+            launcher,
+            loader,
+            &expected_sub,
+            &forbidden_sub,
+        );
+
+        let v = version.clone();
+        let es = expected_sub.clone();
+        let fs = forbidden_sub.clone();
+        std::thread::spawn(move || {
+            exercise_unsupported_environment(expect_det, &v, launcher, loader, &es, &fs);
+        })
+        .join()
+        .expect("native thread unsupported environment check panicked");
+    });
+    passed.is_ok()
+}
 
 /// # Safety
 /// Called only by `SessionHost` on its live Java 21 JVM.
@@ -178,7 +384,7 @@ pub unsafe extern "system" fn Java_SessionHost_checkConnectionFailedCleanup(
 }
 
 fn exercise_java_exception_conversion() {
-    let session = unsafe { internal_session::Bridge::connect() }.expect("internal connect");
+    let session = unsafe { session::Bridge::connect() }.expect("internal connect");
     assert!(session.is_connected());
 
     // Exception with a non-null message.
@@ -278,8 +484,8 @@ fn exercise_partial_init_cleanup() {
     let released = Arc::new(AtomicBool::new(false));
     let released_flag = released.clone();
 
-    let err = internal_session::Session::initialize(
-        internal_session::Backend::Jvm(connection),
+    let err = session::Session::initialize(
+        session::Backend::Jvm(connection),
         |backend, resources| {
             let mut global = Some(backend.with_env(|env| {
                 let local = env.new_string("partial-init-resource")?;
@@ -329,7 +535,7 @@ pub unsafe extern "system" fn Java_SessionHost_checkPartialInitCleanup(
 }
 
 fn exercise_busy_disconnect() {
-    let session = unsafe { internal_session::Bridge::connect() }.expect("connect for busy test");
+    let session = unsafe { session::Bridge::connect() }.expect("connect for busy test");
 
     session
         .with_env(|env| {
@@ -338,7 +544,7 @@ fn exercise_busy_disconnect() {
                 .disconnect()
                 .expect_err("disconnect inside active with_env must be busy");
             assert!(matches!(err, BridgeError::Jvm { .. }));
-            assert_eq!(session.state(), internal_session::SessionState::Disconnecting);
+            assert_eq!(session.state(), session::SessionState::Disconnecting);
             assert!(!session.is_connected());
             // New operations are rejected immediately while Disconnecting.
             assert!(matches!(
@@ -354,7 +560,7 @@ fn exercise_busy_disconnect() {
 
     // Retrying disconnect after the active scope exits succeeds.
     session.disconnect().expect("retry disconnect after scope");
-    assert_eq!(session.state(), internal_session::SessionState::Disconnected);
+    assert_eq!(session.state(), session::SessionState::Disconnected);
     assert!(matches!(
         session.with_env(|_| Ok(())),
         Err(BridgeError::Disconnected)

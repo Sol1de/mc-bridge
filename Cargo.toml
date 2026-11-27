@@ -9,3 +9,4 @@ readme = "README.md"
 
 [dependencies]
 jvm-link = "0.1.0"
+mc-mappings = "0.1.0"
