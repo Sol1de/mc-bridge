@@ -10,6 +10,10 @@ pub type Result<T> = std::result::Result<T, BridgeError>;
 pub enum BridgeError {
     /// Session is closed, closing, or was never opened.
     Disconnected,
+    /// An argument violates the operation's contract.
+    InvalidArgument { argument: &'static str, reason: &'static str },
+    /// The game thread could not accept or start the operation.
+    GameThreadUnavailable,
     /// Running environment is unsupported, ambiguous, or failed bootstrap proof.
     UnsupportedEnvironment {
         detected: Option<Environment>,
@@ -33,6 +37,8 @@ impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Disconnected => f.write_str("session is disconnected"),
+            Self::InvalidArgument { argument, reason } => write!(f, "invalid {argument}: {reason}"),
+            Self::GameThreadUnavailable => f.write_str("game thread unavailable"),
             Self::UnsupportedEnvironment {
                 detected: Some(env),
                 reason,

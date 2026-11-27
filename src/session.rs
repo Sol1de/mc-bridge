@@ -1,4 +1,5 @@
 use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
+use crate::dispatch::Dispatcher;
 use jvm_link::jni::{
     self, Env,
     objects::{JClass, JObject},
@@ -109,8 +110,9 @@ impl SessionContext {
 /// Owned Minecraft session backed by a borrowed `jvm-link` connection.
 pub struct Session {
     lifecycle: Mutex<Lifecycle>,
-    backend: Backend,
+    backend: Arc<Backend>,
     context: SessionContext,
+    dispatcher: Arc<Dispatcher>,
 }
 
 struct Lifecycle {
@@ -173,11 +175,17 @@ impl Session {
             }
         };
         guard.armed = false;
-        let resources = std::mem::take(&mut guard.resources);
+        let mut resources = std::mem::take(&mut guard.resources);
         drop(guard);
+        let dispatcher = Arc::new(Dispatcher::default());
+        if context.members.is_some() {
+            let dispatcher = dispatcher.clone();
+            resources.push(move |backend| dispatcher.release(backend));
+        }
         Ok(Self {
-            backend,
+            backend: Arc::new(backend),
             context,
+            dispatcher,
             lifecycle: Mutex::new(Lifecycle {
                 state: SessionState::Connected,
                 active: 0,
@@ -206,6 +214,25 @@ impl Session {
     /// Returns `true` only while the session is [`SessionState::Connected`].
     pub fn is_connected(&self) -> bool {
         self.state() == SessionState::Connected
+    }
+
+    /// Runs an operation on the game thread, inline when already on that thread.
+    pub fn run_on_game_thread<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        self.with_game_thread(move |_, _, _| Ok(operation()))
+    }
+
+    pub(crate) fn with_game_thread<T: Send + 'static>(
+        &self,
+        operation: impl for<'local> FnOnce(&mut Env<'local>, &MemberCache, &JObject<'local>) -> Result<T>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        let _guard = self.admit()?;
+        let members = self.context.members.as_ref().ok_or(BridgeError::Disconnected)?;
+        self.dispatcher.run(&self.backend, members, operation)
     }
 
     /// Releases session-owned resources and closes the borrowed `jvm-link` connection.

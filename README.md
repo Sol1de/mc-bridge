@@ -3,8 +3,11 @@
 Minecraft façade for native code running inside the game's JVM (Windows x64, Java 21), built on
 [jvm-link](https://github.com/Sol1de/jvm-link) and [mc-mappings](https://github.com/Sol1de/mc-mappings).
 
-**Status:** API catalog revised before implementation; implementation not started.
-mc-mappings `data_version` 2 provides every symbol the catalog names.
+Session bootstrap, game-thread dispatch, and the [local player API](spec/api/player.md)
+are implemented. mc-mappings `data_version` 2 provides every symbol the catalog names.
+
+The Java 21 technical host exercises the local player API on both Minecraft versions using
+isolated fixtures. Run it with `tests/java21-host/run.ps1 -JavaHome <JDK 21 path>`.
 
 ## Specification
 

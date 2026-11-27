@@ -539,7 +539,7 @@ public final class SessionHost {
         });
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         if (Runtime.version().feature() != 21) {
             throw new AssertionError("This technical host requires Java 21");
         }
@@ -742,6 +742,9 @@ public final class SessionHost {
         // 4. MB-4 member resolution, signature checks, version-scoped symbols, version-specific
         // type conversions, and session / classloader cache isolation & invalidation.
         runMemberResolutionTests(app);
+        var playerFixtures = java.nio.file.Path.of(args[1]).resolve("player");
+        PlayerFixture.run(playerFixtures, "1.21");
+        PlayerFixture.run(playerFixtures, "1.21.11");
 
         System.out.println("mc-bridge Java 21 session, environment & member cache host passed; JVM remains alive");
     }
@@ -909,5 +912,6 @@ public final class SessionHost {
                 throw new AssertionError("ClassLoader switch & invalidation check failed");
             }
         });
+
     }
 }

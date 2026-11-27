@@ -337,11 +337,11 @@ pub(crate) fn load_class<'local>(
     Ok(unsafe { JClass::from_raw(env, obj.into_raw()) })
 }
 
-fn jstr(c: &'static CStr) -> &'static JNIStr {
+pub(crate) fn jstr(c: &'static CStr) -> &'static JNIStr {
     JNIStr::from_cstr(c).expect("valid ASCII JNI string literal")
 }
 
-fn msig(sig: &str) -> RuntimeMethodSignature {
+pub(crate) fn msig(sig: &str) -> RuntimeMethodSignature {
     RuntimeMethodSignature::from_str(sig).expect("valid static JNI method signature")
 }
 

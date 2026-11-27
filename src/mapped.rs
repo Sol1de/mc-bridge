@@ -1,0 +1,266 @@
+use crate::{
+    BridgeError, Result,
+    environment::{jstr, map_local_jni_error, msig},
+    members::{ExpectedField, ExpectedMethod, MemberCache},
+};
+use jvm_link::jni::{
+    Env,
+    objects::{JObject, JString, JValue, JValueOwned},
+    signature::{JavaType, Primitive, ReturnType},
+    sys::jvalue,
+};
+use std::ffi::CStr;
+
+pub(crate) struct Mapped<'env, 'local> {
+    pub(crate) env: &'env mut Env<'local>,
+    pub(crate) members: &'env MemberCache,
+}
+
+macro_rules! readers {
+    ($($name:ident, $read:ident, $primitive:ident, $convert:ident, $ty:ty);* $(;)?) => {
+        $(
+            pub(crate) fn $name(&mut self, object: &JObject<'_>, symbol: &str) -> Result<$ty> {
+                self.$read(object, symbol, Primitive::$primitive)?
+                    .$convert().map_err(|error| map_local_jni_error(self.env, error))
+            }
+        )*
+    };
+}
+
+impl<'local> Mapped<'_, 'local> {
+    pub(crate) fn client(&mut self) -> Result<JObject<'local>> {
+        let symbol = "minecraft.client.get_instance";
+        let class = self.members.class(self.env, "minecraft.client")?;
+        let method = self.members.method(
+            self.env,
+            symbol,
+            ExpectedMethod::static_method(&[], ReturnType::Object),
+        )?;
+        let value = unsafe {
+            self.env.call_static_method_unchecked(
+                &class,
+                method.static_id(symbol)?,
+                ReturnType::Object,
+                &[],
+            )
+        };
+        let client = value
+            .and_then(JValueOwned::l)
+            .map_err(|error| map_local_jni_error(self.env, error))?;
+        require_object(&client, symbol)?;
+        Ok(client)
+    }
+
+    pub(crate) fn on_game_thread(&mut self, client: &JObject<'_>) -> Result<bool> {
+        self.call_bool(client, "minecraft.blockable_event_loop.is_same_thread")
+    }
+
+    pub(crate) fn execute(&mut self, client: &JObject<'_>, task: &JObject<'_>) -> Result<()> {
+        self.call(
+            client,
+            "minecraft.blockable_event_loop.execute",
+            &[JavaType::Object],
+            ReturnType::Primitive(Primitive::Void),
+            &[JValue::from(task).as_jni()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn call(
+        &mut self,
+        object: &JObject<'_>,
+        symbol: &str,
+        args: &[JavaType],
+        ret: ReturnType,
+        values: &[jvalue],
+    ) -> Result<JValueOwned<'local>> {
+        require_object(object, symbol)?;
+        let method = self
+            .members
+            .method(self.env, symbol, ExpectedMethod::instance(args, ret))?;
+        // Internal callers use the receiver and arguments of the catalog signature above.
+        unsafe {
+            self.env
+                .call_method_unchecked(object, method.instance_id(symbol)?, ret, values)
+        }
+        .map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn call_object(
+        &mut self,
+        object: &JObject<'_>,
+        symbol: &str,
+    ) -> Result<JObject<'local>> {
+        self.call(object, symbol, &[], ReturnType::Object, &[])?
+            .l()
+            .map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn external(
+        &mut self,
+        object: &JObject<'_>,
+        name: &'static CStr,
+        signature: &str,
+    ) -> Result<JValueOwned<'local>> {
+        require_object(object, name.to_str().expect("ASCII method name"))?;
+        self.env
+            .call_method(object, jstr(name), msig(signature).method_signature(), &[])
+            .map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn string(&mut self, object: JObject<'local>) -> Result<String> {
+        let value = self
+            .env
+            .cast_local::<JString>(object)
+            .map_err(|error| map_local_jni_error(self.env, error))?;
+        let result = value.try_to_string(self.env);
+        self.env.delete_local_ref(value);
+        result.map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn external_object(
+        &mut self,
+        object: &JObject<'_>,
+        name: &'static CStr,
+        signature: &str,
+    ) -> Result<JObject<'local>> {
+        self.external(object, name, signature)?
+            .l()
+            .map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    fn call_primitive(
+        &mut self,
+        object: &JObject<'_>,
+        symbol: &str,
+        primitive: Primitive,
+    ) -> Result<JValueOwned<'local>> {
+        self.call(object, symbol, &[], ReturnType::Primitive(primitive), &[])
+    }
+
+    pub(crate) fn field_object(
+        &mut self,
+        object: &JObject<'_>,
+        symbol: &str,
+    ) -> Result<JObject<'local>> {
+        self.read_field(object, symbol, JavaType::Object, ReturnType::Object)?
+            .l()
+            .map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn static_object(&mut self, symbol: &str) -> Result<JObject<'local>> {
+        let field = self.members.field(
+            self.env,
+            symbol,
+            ExpectedField::static_field(JavaType::Object),
+        )?;
+        let owner = self.members.field_owner_class(self.env, &field)?;
+        let result = unsafe {
+            self.env
+                .get_static_field_unchecked(&owner, field.static_id(symbol)?, JavaType::Object)
+        };
+        self.env.delete_local_ref(owner);
+        result
+            .and_then(JValueOwned::l)
+            .map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn set_key_down(&mut self, key: &JObject<'_>, down: bool) -> Result<()> {
+        let symbol = "minecraft.key_mapping.set_down";
+        require_object(key, symbol)?;
+        let ret = ReturnType::Primitive(Primitive::Void);
+        let method = self.members.method(
+            self.env,
+            symbol,
+            ExpectedMethod::instance(&[JavaType::Primitive(Primitive::Boolean)], ret),
+        )?;
+        let owner = self.members.method_owner_class(self.env, &method)?;
+        // ToggleKeyMapping interprets virtual setDown as a physical event in toggle mode.
+        let result = unsafe {
+            self.env.call_nonvirtual_method_unchecked(
+                key,
+                &owner,
+                method.instance_id(symbol)?,
+                ret,
+                &[JValue::from(down).as_jni()],
+            )
+        };
+        self.env.delete_local_ref(owner);
+        result.map_err(|error| map_local_jni_error(self.env, error))?;
+        Ok(())
+    }
+
+    fn field_primitive(
+        &mut self,
+        object: &JObject<'_>,
+        symbol: &str,
+        primitive: Primitive,
+    ) -> Result<JValueOwned<'local>> {
+        self.read_field(
+            object,
+            symbol,
+            JavaType::Primitive(primitive),
+            ReturnType::Primitive(primitive),
+        )
+    }
+
+    fn read_field(
+        &mut self,
+        object: &JObject<'_>,
+        symbol: &str,
+        ty: JavaType,
+        ret: ReturnType,
+    ) -> Result<JValueOwned<'local>> {
+        require_object(object, symbol)?;
+        let field = self
+            .members
+            .field(self.env, symbol, ExpectedField::instance(ty))?;
+        unsafe {
+            self.env
+                .get_field_unchecked(object, field.instance_id(symbol)?, ret)
+        }
+        .map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn write_fields<const N: usize>(
+        &mut self,
+        object: &JObject<'_>,
+        primitive: Primitive,
+        writes: [(&str, JValue<'_>); N],
+    ) -> Result<()> {
+        let mut fields = Vec::with_capacity(N);
+        for (symbol, value) in writes {
+            require_object(object, symbol)?;
+            let field = self.members.field(
+                self.env,
+                symbol,
+                ExpectedField::instance(JavaType::Primitive(primitive)),
+            )?;
+            fields.push((field.instance_id(symbol)?, value));
+        }
+        for (field, value) in fields {
+            unsafe { self.env.set_field_unchecked(object, field, value) }
+                .map_err(|error| map_local_jni_error(self.env, error))?;
+        }
+        Ok(())
+    }
+
+    readers! {
+        call_bool, call_primitive, Boolean, z, bool;
+        call_int, call_primitive, Int, i, i32;
+        call_float, call_primitive, Float, f, f32;
+        call_double, call_primitive, Double, d, f64;
+        field_bool, field_primitive, Boolean, z, bool;
+        field_int, field_primitive, Int, i, i32;
+        field_double, field_primitive, Double, d, f64;
+    }
+}
+
+fn require_object(object: &JObject<'_>, symbol: &str) -> Result<()> {
+    if object.is_null() {
+        return Err(BridgeError::Jvm {
+            message: format!("null receiver for {symbol}"),
+        });
+    }
+    Ok(())
+}

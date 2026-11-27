@@ -7,12 +7,18 @@
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
 compile_error!("mc-bridge targets Windows x64 only.");
 
+mod dispatch;
 mod environment;
 mod error;
+mod mapped;
 mod members;
+mod player;
 mod session;
 
 pub use environment::Environment;
 pub use error::{BridgeError, Result};
 pub use mc_mappings::{Launcher, Loader};
+pub use player::{
+    Aabb, EntitySnapshot, EquipmentInfo, GameMode, ItemStackInfo, PlayerSnapshot, Rotation, Vec3,
+};
 pub use session::{Bridge, Session, SessionState};

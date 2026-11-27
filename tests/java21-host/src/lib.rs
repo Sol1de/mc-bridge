@@ -9,12 +9,20 @@ use mc_bridge::{
 // Compile internal modules unchanged (same pattern as jvm-link's technical host) so we can
 // verify `Session::with_env`, `Session::with_loaded_class`, and `describe_throwable` without
 // exposing JNI or obfuscated names in mc-bridge's public API.
+#[allow(dead_code)]
+#[path = "../../../src/dispatch.rs"]
+mod dispatch;
 #[path = "../../../src/environment.rs"]
 mod environment;
+#[allow(dead_code)]
 #[path = "../../../src/error.rs"]
 mod error;
 #[path = "../../../src/members.rs"]
 mod members;
+#[allow(dead_code)]
+#[path = "../../../src/mapped.rs"]
+mod mapped;
+#[allow(dead_code)]
 #[path = "../../../src/session.rs"]
 mod session;
 
@@ -22,6 +30,7 @@ use environment::Environment;
 use error::{BridgeError, Result};
 
 mod hook_proof;
+mod player;
 
 fn parse_launcher(s: &str) -> Launcher {
     match s {
