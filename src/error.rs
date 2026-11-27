@@ -14,6 +14,8 @@ pub enum BridgeError {
     InvalidArgument { argument: &'static str, reason: &'static str },
     /// The game thread could not accept or start the operation.
     GameThreadUnavailable,
+    /// The operation was cancelled before starting (for example by `Session::disconnect`).
+    Cancelled,
     /// Running environment is unsupported, ambiguous, or failed bootstrap proof.
     UnsupportedEnvironment {
         detected: Option<Environment>,
@@ -39,6 +41,7 @@ impl fmt::Display for BridgeError {
             Self::Disconnected => f.write_str("session is disconnected"),
             Self::InvalidArgument { argument, reason } => write!(f, "invalid {argument}: {reason}"),
             Self::GameThreadUnavailable => f.write_str("game thread unavailable"),
+            Self::Cancelled => f.write_str("operation cancelled"),
             Self::UnsupportedEnvironment {
                 detected: Some(env),
                 reason,

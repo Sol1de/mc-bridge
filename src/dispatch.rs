@@ -16,7 +16,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -24,13 +24,26 @@ use std::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const QUEUE_LIMIT: usize = 64;
-type Job = Box<dyn FnOnce() + Send>;
-static JOBS: LazyLock<Mutex<HashMap<i64, Job>>> = LazyLock::new(Mutex::default);
+type Job = Box<dyn FnOnce(bool) + Send>;
+static JOBS: LazyLock<Mutex<HashMap<i64, (u64, Job)>>> = LazyLock::new(Mutex::default);
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+static NEXT_DISPATCHER_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Default)]
 pub(crate) struct Dispatcher {
+    id: u64,
+    closed: AtomicBool,
     task_class: Mutex<Option<Global<JClass<'static>>>>,
+}
+
+impl Default for Dispatcher {
+    fn default() -> Self {
+        Self {
+            id: NEXT_DISPATCHER_ID.fetch_add(1, Ordering::Relaxed),
+            closed: AtomicBool::new(false),
+            task_class: Mutex::new(None),
+        }
+    }
 }
 
 impl Dispatcher {
@@ -59,24 +72,31 @@ impl Dispatcher {
                 let backend = backend.clone();
                 let members = members.clone();
                 let (send, receive) = mpsc::channel();
-                let job = Pending::new(Box::new(move || {
-                    let result = backend
-                        .with_env(|env| {
-                            Ok((|| {
-                                let mut game = Mapped {
-                                    env,
-                                    members: &members,
-                                };
-                                let client = game.client()?;
-                                if !game.on_game_thread(&client)? {
-                                    return Err(BridgeError::GameThreadUnavailable);
-                                }
-                                operation(game.env, &members, &client)
-                            })())
-                        })
-                        .and_then(|result| result);
-                    let _ = send.send(result);
-                }))?;
+                let job = Pending::new(
+                    self,
+                    Box::new(move |run| {
+                        let result = if run {
+                            backend
+                                .with_env(|env| {
+                                    Ok((|| {
+                                        let mut game = Mapped {
+                                            env,
+                                            members: &members,
+                                        };
+                                        let client = game.client()?;
+                                        if !game.on_game_thread(&client)? {
+                                            return Err(BridgeError::GameThreadUnavailable);
+                                        }
+                                        operation(game.env, &members, &client)
+                                    })())
+                                })
+                                .and_then(|result| result)
+                        } else {
+                            Err(BridgeError::Cancelled)
+                        };
+                        let _ = send.send(result);
+                    }),
+                )?;
                 let id = job.0;
                 pending = Some((job, receive));
                 let task = game
@@ -140,6 +160,29 @@ impl Dispatcher {
         result.map_err(|error| map_local_jni_error(env, error))
     }
 
+    /// Closes new submissions on this dispatcher and cancels any queued jobs not yet started.
+    pub(crate) fn close(&self) {
+        let cancelled: Vec<Job> = {
+            let mut jobs = JOBS.lock().unwrap_or_else(|error| error.into_inner());
+            self.closed.store(true, Ordering::SeqCst);
+            let ids: Vec<i64> = jobs
+                .iter()
+                .filter_map(|(&id, (owner, _))| (*owner == self.id).then_some(id))
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| jobs.remove(&id).map(|(_, job)| job))
+                .collect()
+        };
+        for job in cancelled {
+            job(false);
+        }
+    }
+
+    #[allow(dead_code)] // Used by technical host tests.
+    pub(crate) fn active_callbacks() -> usize {
+        ACTIVE_CALLBACKS.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn release(&self, backend: &Backend) -> Result<()> {
         let mut slot = self
             .task_class
@@ -166,13 +209,16 @@ impl Dispatcher {
 struct Pending(i64);
 
 impl Pending {
-    fn new(job: Job) -> Result<Self> {
+    fn new(dispatcher: &Dispatcher, job: Job) -> Result<Self> {
         let mut jobs = JOBS.lock().unwrap_or_else(|error| error.into_inner());
+        if dispatcher.closed.load(Ordering::SeqCst) {
+            return Err(BridgeError::Cancelled);
+        }
         if jobs.len() >= QUEUE_LIMIT {
             return Err(BridgeError::GameThreadUnavailable);
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        jobs.insert(id, job);
+        jobs.insert(id, (dispatcher.id, job));
         Ok(Self(id))
     }
 
@@ -191,14 +237,31 @@ impl Drop for Pending {
     }
 }
 
+struct CallbackGuard;
+
+impl CallbackGuard {
+    fn enter() -> Self {
+        ACTIVE_CALLBACKS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        ACTIVE_CALLBACKS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 extern "system" fn complete(_: *mut sys::JNIEnv, _: sys::jclass, id: sys::jlong) {
+    let _guard = CallbackGuard::enter();
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let job = JOBS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .remove(&id);
+            .remove(&id)
+            .map(|(_, job)| job);
         if let Some(job) = job {
-            job();
+            job(true);
         }
     }));
 }

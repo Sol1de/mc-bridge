@@ -5,7 +5,13 @@ use jvm_link::jni::{
     self, Env,
     objects::{JClass, JObject},
 };
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::ThreadId,
+    time::{Duration, Instant},
+};
+
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Connection lifecycle state of a [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +117,7 @@ impl SessionContext {
 /// Owned Minecraft session backed by a borrowed `jvm-link` connection.
 pub struct Session {
     lifecycle: Mutex<Lifecycle>,
+    drained: Condvar,
     backend: Arc<Backend>,
     context: SessionContext,
     dispatcher: Arc<Dispatcher>,
@@ -119,7 +126,7 @@ pub struct Session {
 
 struct Lifecycle {
     state: SessionState,
-    active: usize,
+    active_threads: Vec<ThreadId>,
     disconnecting: bool,
     /// Session-owned cleanup hooks released in reverse acquisition order before `close()`.
     resources: InitResources,
@@ -182,8 +189,8 @@ impl Session {
         let dispatcher = Arc::new(Dispatcher::default());
         let world_cache = Arc::new(Mutex::new(WorldCache::default()));
         if context.members.is_some() {
-            let dispatcher = dispatcher.clone();
-            resources.push(move |backend| dispatcher.release(backend));
+            // LIFO release order: native entry points (Dispatcher) first, then WorldCache,
+            // then MemberCache, then jvm-link Connection::close().
             let world_cache = world_cache.clone();
             resources.push(move |backend| {
                 backend.with_env(|_| {
@@ -192,15 +199,18 @@ impl Session {
                     Ok(())
                 })
             });
+            let dispatcher = dispatcher.clone();
+            resources.push(move |backend| dispatcher.release(backend));
         }
         Ok(Self {
             backend: Arc::new(backend),
             context,
             dispatcher,
             world_cache,
+            drained: Condvar::new(),
             lifecycle: Mutex::new(Lifecycle {
                 state: SessionState::Connected,
-                active: 0,
+                active_threads: Vec::new(),
                 disconnecting: false,
                 resources,
             }),
@@ -247,15 +257,27 @@ impl Session {
         self.dispatcher.run(&self.backend, members, operation)
     }
 
-    /// Releases session-owned resources and closes the borrowed `jvm-link` connection.
+    /// Stops bridge activities, releases session-owned resources, and closes the borrowed
+    /// `jvm-link` connection.
     ///
-    /// Idempotent once [`SessionState::Disconnected`]. If an operation or another
-    /// disconnect is in flight, a resource fails to release, or `jvm-link` cleanup fails,
-    /// the session stays in [`SessionState::Disconnecting`] and `disconnect` may be retried.
+    /// Order: rejects new operations, closes submissions and cancels queued tasks, drains
+    /// in-flight operations, removes native entry points and waits for their exit, frees
+    /// caches/references, then closes `jvm-link`.
+    ///
+    /// Idempotent once [`SessionState::Disconnected`]. If an operation fails to drain in
+    /// time (or `disconnect` is called re-entrantly from an active operation), another
+    /// disconnect is in progress, a resource fails to release, or `jvm-link` cleanup fails,
+    /// the session stays in [`SessionState::Disconnecting`] (unload not allowed) and
+    /// `disconnect` may be retried.
     ///
     /// Later operations on this session return [`BridgeError::Disconnected`].
     /// To reconnect, call [`Bridge::connect`] explicitly.
     pub fn disconnect(&self) -> Result<()> {
+        self.disconnect_with_timeout(DRAIN_TIMEOUT)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn disconnect_with_timeout(&self, timeout: Duration) -> Result<()> {
         let mut guard = {
             let mut lifecycle = self.lock();
             if lifecycle.state == SessionState::Disconnected {
@@ -267,19 +289,55 @@ impl Session {
                     message: "session busy (disconnect already in progress)".to_owned(),
                 });
             }
-            if lifecycle.active != 0 {
-                return Err(BridgeError::Jvm {
-                    message: format!("session busy ({} active operation(s))", lifecycle.active),
-                });
-            }
             lifecycle.disconnecting = true;
             DisconnectGuard {
                 session: self,
-                resources: std::mem::take(&mut lifecycle.resources),
+                resources: InitResources::default(),
             }
         };
 
-        // Release session resources (e.g. globals/caches) while the connection is still open.
+        // Close dispatcher submissions and wake any queued (not-yet-started) tasks with Cancelled.
+        self.dispatcher.close();
+
+        {
+            let current = std::thread::current().id();
+            let deadline = Instant::now() + timeout;
+            let mut lifecycle = self.lock();
+            while !lifecycle.active_threads.is_empty() {
+                if lifecycle.active_threads.contains(&current) {
+                    return Err(BridgeError::Jvm {
+                        message: format!(
+                            "session busy ({} active operation(s))",
+                            lifecycle.active_threads.len()
+                        ),
+                    });
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(BridgeError::Jvm {
+                        message: format!(
+                            "session busy ({} active operation(s))",
+                            lifecycle.active_threads.len()
+                        ),
+                    });
+                };
+                let (next, wait_result) = self
+                    .drained
+                    .wait_timeout(lifecycle, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                lifecycle = next;
+                if wait_result.timed_out() && !lifecycle.active_threads.is_empty() {
+                    return Err(BridgeError::Jvm {
+                        message: format!(
+                            "session busy ({} active operation(s))",
+                            lifecycle.active_threads.len()
+                        ),
+                    });
+                }
+            }
+            guard.resources = std::mem::take(&mut lifecycle.resources);
+        }
+
+        // Release native entry points, then caches/globals while the connection is still open.
         guard.resources.release_retryable(&self.backend)?;
 
         self.backend.close()?;
@@ -356,8 +414,9 @@ impl Session {
         if lifecycle.state != SessionState::Connected {
             return Err(BridgeError::Disconnected);
         }
-        lifecycle.active += 1;
-        Ok(OperationGuard(self))
+        let thread = std::thread::current().id();
+        lifecycle.active_threads.push(thread);
+        Ok(OperationGuard(self, thread))
     }
 
     fn lock(&self) -> MutexGuard<'_, Lifecycle> {
@@ -365,11 +424,17 @@ impl Session {
     }
 }
 
-struct OperationGuard<'a>(&'a Session);
+struct OperationGuard<'a>(&'a Session, ThreadId);
 
 impl Drop for OperationGuard<'_> {
     fn drop(&mut self) {
-        self.0.lock().active -= 1;
+        let mut lifecycle = self.0.lock();
+        if let Some(pos) = lifecycle.active_threads.iter().position(|id| *id == self.1) {
+            lifecycle.active_threads.swap_remove(pos);
+        }
+        if lifecycle.active_threads.is_empty() {
+            self.0.drained.notify_all();
+        }
     }
 }
 
@@ -395,6 +460,7 @@ impl Drop for Session {
             return;
         }
         lifecycle.state = SessionState::Disconnecting;
+        self.dispatcher.close();
         let mut guard = InitGuard {
             backend: &self.backend,
             resources: std::mem::take(&mut lifecycle.resources),
@@ -801,6 +867,85 @@ mod tests {
         assert!(events.lock().unwrap().is_empty());
 
         drop(active);
+        session.disconnect().unwrap();
+        assert_eq!(session.state(), SessionState::Disconnected);
+        assert_eq!(*events.lock().unwrap(), vec!["release_1", "close_ok"]);
+    }
+
+    #[test]
+    fn disconnect_drains_in_flight_operation_from_another_thread() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+
+        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+            r.push(move |_| {
+                e1.lock().unwrap().push("release_1");
+                Ok(())
+            });
+            Ok(SessionContext::fake())
+        })
+        .unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let b_entered = entered.clone();
+        std::thread::scope(|threads| {
+            let s = &session;
+            threads.spawn(move || {
+                let _active = s.admit().unwrap();
+                b_entered.wait();
+                std::thread::sleep(Duration::from_millis(25));
+            });
+
+            entered.wait();
+            session.disconnect().unwrap();
+        });
+
+        assert_eq!(session.state(), SessionState::Disconnected);
+        assert_eq!(*events.lock().unwrap(), vec!["release_1", "close_ok"]);
+    }
+
+    #[test]
+    fn disconnect_timeout_keeps_disconnecting_and_retries_after_operation_exits() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e1 = events.clone();
+
+        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+            r.push(move |_| {
+                e1.lock().unwrap().push("release_1");
+                Ok(())
+            });
+            Ok(SessionContext::fake())
+        })
+        .unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let b_entered = entered.clone();
+        let b_release = release.clone();
+
+        std::thread::scope(|threads| {
+            let s = &session;
+            threads.spawn(move || {
+                let _active = s.admit().unwrap();
+                b_entered.wait();
+                b_release.wait();
+            });
+
+            entered.wait();
+            let err = session
+                .disconnect_with_timeout(Duration::from_millis(20))
+                .unwrap_err();
+            assert!(matches!(err, BridgeError::Jvm { .. }));
+            assert_eq!(session.state(), SessionState::Disconnecting);
+            assert!(matches!(
+                session.with_env(|_| Ok(())),
+                Err(BridgeError::Disconnected)
+            ));
+            assert!(events.lock().unwrap().is_empty());
+
+            release.wait();
+        });
+
         session.disconnect().unwrap();
         assert_eq!(session.state(), SessionState::Disconnected);
         assert_eq!(*events.lock().unwrap(), vec!["release_1", "close_ok"]);

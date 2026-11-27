@@ -608,6 +608,99 @@ pub unsafe extern "system" fn Java_SessionHost_checkBusyDisconnect(
     passed.is_ok()
 }
 
+/// # Safety
+/// Called only by `PlayerFixture` on its live Java 21 JVM with a live Render thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
+    _: *mut jni::sys::JNIEnv,
+    _: jni::sys::jclass,
+) -> jni::sys::jboolean {
+    use std::{
+        sync::{Arc, Barrier},
+        time::Duration,
+    };
+
+    let passed = std::panic::catch_unwind(|| {
+        // 1. In-flight task blocks Render thread, second task is queued, disconnect_with_timeout
+        //    cancels the queued task with Cancelled, times out in Disconnecting (no unload),
+        //    then retries cleanly once the in-flight task finishes and stale GameTask runs safely.
+        let session = Arc::new(unsafe { session::Bridge::connect() }.expect("connect disconnect 1"));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let s1 = session.clone();
+        let b_entered = entered.clone();
+        let b_release = release.clone();
+        let in_flight = std::thread::spawn(move || {
+            s1.run_on_game_thread(move || {
+                b_entered.wait();
+                b_release.wait();
+                42_i32
+            })
+        });
+
+        entered.wait();
+
+        let s2 = session.clone();
+        let queued = std::thread::spawn(move || s2.run_on_game_thread(|| 100_i32));
+        // Give the queued worker time to submit its GameTask onto the blocked Render thread.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let err = session
+            .disconnect_with_timeout(Duration::from_millis(50))
+            .expect_err("disconnect must report busy while in-flight task is still running");
+        assert!(matches!(err, BridgeError::Jvm { .. }));
+        assert_eq!(session.state(), session::SessionState::Disconnecting);
+        assert!(matches!(
+            session.run_on_game_thread(|| 1),
+            Err(BridgeError::Disconnected)
+        ));
+        assert_eq!(
+            queued.join().expect("queued worker panicked"),
+            Err(BridgeError::Cancelled)
+        );
+
+        release.wait();
+        assert_eq!(in_flight.join().expect("in-flight worker panicked"), Ok(42));
+
+        // Retry disconnect now that the in-flight operation exited; stale GameTask is disabled.
+        session.disconnect().expect("retry disconnect");
+        assert_eq!(session.state(), session::SessionState::Disconnected);
+        assert_eq!(dispatch::Dispatcher::active_callbacks(), 0);
+        session.disconnect().expect("idempotent disconnect");
+
+        // 2. Normal disconnect drains a short in-flight task to completion.
+        let session2 = Arc::new(unsafe { session::Bridge::connect() }.expect("connect disconnect 2"));
+        let entered2 = Arc::new(Barrier::new(2));
+        let s3 = session2.clone();
+        let b_entered2 = entered2.clone();
+        let draining = std::thread::spawn(move || {
+            s3.run_on_game_thread(move || {
+                b_entered2.wait();
+                std::thread::sleep(Duration::from_millis(30));
+                99_i32
+            })
+        });
+        entered2.wait();
+        session2.disconnect().expect("disconnect drains in-flight op");
+        assert_eq!(draining.join().expect("draining worker panicked"), Ok(99));
+        assert_eq!(session2.state(), session::SessionState::Disconnected);
+        assert_eq!(dispatch::Dispatcher::active_callbacks(), 0);
+
+        // 3. Explicit reconnection via public API works cleanly and old session stays disconnected.
+        let reconnected = unsafe { Bridge::connect() }.expect("public reconnect");
+        assert_eq!(reconnected.run_on_game_thread(|| 7_i32).unwrap(), 7);
+        assert_eq!(session2.state(), session::SessionState::Disconnected);
+        reconnected.disconnect().expect("public disconnect");
+        reconnected.disconnect().expect("public idempotent disconnect");
+        assert!(matches!(
+            reconnected.run_on_game_thread(|| 1_i32),
+            Err(PublicBridgeError::Disconnected)
+        ));
+    });
+    passed.is_ok()
+}
+
 fn new_default_instance<'local>(
     env: &mut jni::Env<'local>,
     cls: &jni::objects::JClass<'local>,

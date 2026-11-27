@@ -12,6 +12,7 @@ final class PlayerFixture {
     private static native boolean checkPlayer(int stage, double fallDistance);
     private static native boolean checkWorld(int stage);
     private static native boolean checkInventory(int stage);
+    private static native boolean checkDisconnect();
 
     static void run(Path output, String version) throws Exception {
         boolean legacy = version.equals("1.21");
@@ -71,8 +72,11 @@ final class PlayerFixture {
                 if (!passed) throw new AssertionError(version + " inventory stage " + stage);
                 render.submit(() -> verifyInventory.invoke(null, scenario)).get();
             }
+            if (!checkDisconnect()) {
+                throw new AssertionError(version + " safe retryable disconnect failed");
+            }
         }
-        System.out.println(version + " player, world and inventory fixture OK");
+        System.out.println(version + " player, world, inventory and disconnect fixture OK");
     }
 
     private static void check(boolean condition, String version, int stage) {
