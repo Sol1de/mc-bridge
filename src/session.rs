@@ -1,8 +1,7 @@
-use crate::{BridgeError, Environment, Result, environment};
+use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
 use jvm_link::jni::{
     self, Env,
     objects::{JClass, JObject},
-    refs::Global,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -56,7 +55,6 @@ impl Bridge {
             Err(error) => return Err(map_jvm_error(error)),
         };
 
-        // Later tickets (MB-4 mapping cache) plug into this init pipeline after environment detection.
         Session::initialize(Backend::Jvm(connection), |backend, resources| {
             let detected = backend.with_env(|env| Ok(environment::detect_and_prove(env)))??;
             Ok(SessionContext::from_detected(detected, resources))
@@ -68,38 +66,30 @@ type ResourceCleanup = Box<dyn FnMut(&Backend) -> Result<()> + Send>;
 
 pub(crate) struct SessionContext {
     environment: Environment,
-    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
-    selection: Option<mc_mappings::Selection<'static>>,
-    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
-    game_class_loader: Arc<Mutex<Option<Global<JObject<'static>>>>>,
+    members: Option<Arc<MemberCache>>,
 }
 
 impl SessionContext {
     fn from_detected(detected: environment::DetectedSession, resources: &mut InitResources) -> Self {
-        let game_class_loader = Arc::new(Mutex::new(Some(detected.game_class_loader)));
-        let cl_for_cleanup = game_class_loader.clone();
+        let members = Arc::new(MemberCache::new(
+            detected.selection,
+            detected.game_class_loader,
+        ));
+        let members_for_cleanup = members.clone();
         resources.push(move |backend| {
-            if cl_for_cleanup
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none()
-            {
+            if members_for_cleanup.is_destroyed() {
                 return Ok(());
             }
-            // Drop the Global inside a jvm-link scope so native threads do not attach via jni.
-            backend.with_env(|_| {
-                let global = cl_for_cleanup
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                drop(global);
+            // Drop cached JClass and ClassLoader Globals inside a jvm-link scope so native
+            // threads never trigger a parallel JNI attach.
+            backend.with_env(|env| {
+                members_for_cleanup.destroy_in_env(env);
                 Ok(())
             })
         });
         Self {
             environment: detected.environment,
-            selection: Some(detected.selection),
-            game_class_loader,
+            members: Some(members),
         }
     }
 
@@ -111,8 +101,7 @@ impl SessionContext {
                 launcher: mc_mappings::Launcher::Standard,
                 loader: mc_mappings::Loader::None,
             },
-            selection: None,
-            game_class_loader: Arc::new(Mutex::new(None)),
+            members: None,
         }
     }
 }
@@ -204,9 +193,9 @@ impl Session {
     }
 
     /// Selected `mc-mappings` profile for this session.
-    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
+    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
     pub(crate) fn selection(&self) -> Option<mc_mappings::Selection<'static>> {
-        self.context.selection
+        self.context.members.as_ref().map(|m| m.selection())
     }
 
     /// Current lifecycle state of this session.
@@ -269,35 +258,49 @@ impl Session {
         self.backend.with_env(operation)
     }
 
+    /// Runs a crate-internal JNI operation with access to this session's [`MemberCache`].
+    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
+    pub(crate) fn with_members<T>(
+        &self,
+        operation: impl for<'local> FnOnce(&mut Env<'local>, &MemberCache) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.admit()?;
+        let Some(members) = self.context.members.as_ref() else {
+            return Err(BridgeError::Disconnected);
+        };
+        self.backend.with_env(|env| Ok(operation(env, members)))?
+    }
+
+    /// Invalidates cached class globals and member IDs for this session while keeping it connected.
+    #[allow(dead_code)] // Used by cache invalidation paths and the Java 21 technical host.
+    pub(crate) fn invalidate_member_cache(&self) -> Result<()> {
+        self.with_members(|env, members| members.invalidate_in_env(env))
+    }
+
     /// Runs a crate-internal JNI operation with a local reference to the discovered game
     /// `ClassLoader`, usable from both Java and native threads.
-    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
+    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
     pub(crate) fn with_game_class_loader<T>(
         &self,
         operation: impl for<'local> FnOnce(&mut Env<'local>, &JObject<'local>) -> jvm_link::Result<T>,
     ) -> Result<T> {
-        let _guard = self.admit()?;
-        self.backend.with_env(|env| {
-            let local_loader = {
-                let slot = self
-                    .context
-                    .game_class_loader
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let Some(global) = slot.as_ref() else {
-                    return Err(jvm_link::Error::Closed);
-                };
-                env.new_local_ref(global)?
-            };
+        self.with_members(|env, members| {
+            let local_loader = members.local_class_loader(env)?;
             let result = operation(env, &local_loader);
             env.delete_local_ref(local_loader);
-            result
+            match result {
+                Ok(value) => Ok(value),
+                Err(jvm_link::Error::Operation(jni_err)) => {
+                    Err(environment::map_local_jni_error(env, jni_err))
+                }
+                Err(other) => Err(map_jvm_error(other)),
+            }
         })
     }
 
     /// Loads a class by slash-separated JVM internal name through the discovered game
     /// classloader inside a JNI scope (works from unattached native threads).
-    #[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
+    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
     pub(crate) fn with_loaded_class<T>(
         &self,
         internal_name: &str,

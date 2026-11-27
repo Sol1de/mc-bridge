@@ -27,6 +27,11 @@ public final class SessionHost {
             String expectedLoader,
             String expectedReasonSubstr,
             String forbiddenReasonSubstr);
+    private static native boolean checkMemberResolution121();
+    private static native boolean checkMemberResolution12111();
+    private static native boolean checkSignatureMismatchAndAbsent();
+    private static native boolean checkSessionCacheOnActiveLoader(int expectedEntityId);
+    private static native boolean checkClassLoaderSwitch(ClassLoader loaderA, ClassLoader loaderB);
 
     public static final class BrokenMessageException extends RuntimeException {
         @Override
@@ -82,6 +87,331 @@ public final class SessionHost {
         } catch (IOException e) {
             throw new AssertionError(e);
         }
+    }
+
+    /** Minimal Java 21 classfile builder for synthetic member-resolution fixtures (no external deps). */
+    private static final class ClassFileBuilder {
+        static final int ACC_PUBLIC = 0x0001;
+        static final int ACC_STATIC = 0x0008;
+        static final int ACC_SUPER = 0x0020;
+
+        private final String internalName;
+        private final java.util.List<byte[]> pool = new java.util.ArrayList<>();
+        private final Map<String, Integer> poolIndex = new HashMap<>();
+        private final java.util.List<int[]> fields = new java.util.ArrayList<>();
+        private final java.util.List<MethodDef> methods = new java.util.ArrayList<>();
+
+        private static final class MethodDef {
+            final int flags;
+            final int nameIdx;
+            final int descIdx;
+            final int maxStack;
+            final int maxLocals;
+            final byte[] code;
+
+            MethodDef(int flags, int nameIdx, int descIdx, int maxStack, int maxLocals, byte[] code) {
+                this.flags = flags;
+                this.nameIdx = nameIdx;
+                this.descIdx = descIdx;
+                this.maxStack = maxStack;
+                this.maxLocals = maxLocals;
+                this.code = code;
+            }
+        }
+
+        ClassFileBuilder(String internalName) {
+            this.internalName = internalName;
+            addDefaultCtor();
+        }
+
+        private int addPoolEntry(String key, byte[] entry, boolean twoSlots) {
+            Integer existing = poolIndex.get(key);
+            if (existing != null) {
+                return existing;
+            }
+            int idx = pool.size() + 1;
+            pool.add(entry);
+            if (twoSlots) {
+                pool.add(null);
+            }
+            poolIndex.put(key, idx);
+            return idx;
+        }
+
+        private int utf8(String s) {
+            try {
+                ByteArrayOutputStream b = new ByteArrayOutputStream();
+                DataOutputStream d = new DataOutputStream(b);
+                d.writeByte(1);
+                d.writeUTF(s);
+                return addPoolEntry("U:" + s, b.toByteArray(), false);
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }
+
+        private int classRef(String internal) {
+            int nameIdx = utf8(internal);
+            return addPoolEntry("C:" + internal, new byte[]{7, (byte) (nameIdx >> 8), (byte) nameIdx}, false);
+        }
+
+        private int nameAndType(String name, String desc) {
+            int n = utf8(name);
+            int d = utf8(desc);
+            return addPoolEntry("NT:" + name + ":" + desc,
+                    new byte[]{12, (byte) (n >> 8), (byte) n, (byte) (d >> 8), (byte) d}, false);
+        }
+
+        private int fieldRef(String owner, String name, String desc) {
+            int c = classRef(owner);
+            int nt = nameAndType(name, desc);
+            return addPoolEntry("F:" + owner + "." + name + ":" + desc,
+                    new byte[]{9, (byte) (c >> 8), (byte) c, (byte) (nt >> 8), (byte) nt}, false);
+        }
+
+        private int methodRef(String owner, String name, String desc) {
+            int c = classRef(owner);
+            int nt = nameAndType(name, desc);
+            return addPoolEntry("M:" + owner + "." + name + ":" + desc,
+                    new byte[]{10, (byte) (c >> 8), (byte) c, (byte) (nt >> 8), (byte) nt}, false);
+        }
+
+        private int intConst(int val) {
+            return addPoolEntry("I:" + val, new byte[]{
+                    3, (byte) (val >> 24), (byte) (val >> 16), (byte) (val >> 8), (byte) val
+            }, false);
+        }
+
+        private int floatConst(float val) {
+            int bits = Float.floatToRawIntBits(val);
+            return addPoolEntry("FL:" + bits, new byte[]{
+                    4, (byte) (bits >> 24), (byte) (bits >> 16), (byte) (bits >> 8), (byte) bits
+            }, false);
+        }
+
+        private int doubleConst(double val) {
+            long bits = Double.doubleToRawLongBits(val);
+            return addPoolEntry("D:" + bits, new byte[]{
+                    6,
+                    (byte) (bits >> 56), (byte) (bits >> 48), (byte) (bits >> 40), (byte) (bits >> 32),
+                    (byte) (bits >> 24), (byte) (bits >> 16), (byte) (bits >> 8), (byte) bits
+            }, true);
+        }
+
+        private int stringConst(String s) {
+            int u = utf8(s);
+            return addPoolEntry("S:" + s, new byte[]{8, (byte) (u >> 8), (byte) u}, false);
+        }
+
+        private static int argLocals(int flags, String desc) {
+            int locals = (flags & ACC_STATIC) != 0 ? 0 : 1;
+            int i = 1; // skip '('
+            while (desc.charAt(i) != ')') {
+                char c = desc.charAt(i);
+                if (c == 'D' || c == 'J') {
+                    locals += 2;
+                    i++;
+                } else if (c == 'L') {
+                    locals += 1;
+                    i = desc.indexOf(';', i) + 1;
+                } else if (c == '[') {
+                    locals += 1;
+                    while (desc.charAt(i) == '[') i++;
+                    if (desc.charAt(i) == 'L') {
+                        i = desc.indexOf(';', i) + 1;
+                    } else {
+                        i++;
+                    }
+                } else {
+                    locals += 1;
+                    i++;
+                }
+            }
+            return locals;
+        }
+
+        private void addDefaultCtor() {
+            int objInit = methodRef("java/lang/Object", "<init>", "()V");
+            byte[] code = new byte[]{
+                    0x2A, // aload_0
+                    (byte) 0xB7, (byte) (objInit >> 8), (byte) objInit, // invokespecial
+                    (byte) 0xB1 // return
+            };
+            methods.add(new MethodDef(ACC_PUBLIC, utf8("<init>"), utf8("()V"), 1, 1, code));
+        }
+
+        ClassFileBuilder field(int flags, String name, String desc) {
+            fields.add(new int[]{flags, utf8(name), utf8(desc)});
+            return this;
+        }
+
+        ClassFileBuilder returnInt(int flags, String name, String desc, int value) {
+            int c = intConst(value);
+            byte[] code = new byte[]{
+                    0x13, (byte) (c >> 8), (byte) c, // ldc_w
+                    (byte) 0xAC // ireturn
+            };
+            methods.add(new MethodDef(flags, utf8(name), utf8(desc), 1, argLocals(flags, desc), code));
+            return this;
+        }
+
+        ClassFileBuilder returnByte(int flags, String name, String desc, byte value) {
+            byte[] code = new byte[]{
+                    0x10, value, // bipush
+                    (byte) 0xAC  // ireturn
+            };
+            methods.add(new MethodDef(flags, utf8(name), utf8(desc), 1, argLocals(flags, desc), code));
+            return this;
+        }
+
+        ClassFileBuilder returnFloat(int flags, String name, String desc, float value) {
+            int c = floatConst(value);
+            byte[] code = new byte[]{
+                    0x13, (byte) (c >> 8), (byte) c, // ldc_w
+                    (byte) 0xAE // freturn
+            };
+            methods.add(new MethodDef(flags, utf8(name), utf8(desc), 1, argLocals(flags, desc), code));
+            return this;
+        }
+
+        /** Checks arg1 is non-null via Objects.requireNonNull, then returns float value. */
+        ClassFileBuilder requireNonNullArg1AndReturnFloat(int flags, String name, String desc, float value) {
+            int req = methodRef("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;");
+            int c = floatConst(value);
+            byte[] code = new byte[]{
+                    0x2B, // aload_1
+                    (byte) 0xB8, (byte) (req >> 8), (byte) req, // invokestatic requireNonNull
+                    0x57, // pop
+                    0x13, (byte) (c >> 8), (byte) c, // ldc_w
+                    (byte) 0xAE // freturn
+            };
+            methods.add(new MethodDef(flags, utf8(name), utf8(desc), 1, argLocals(flags, desc), code));
+            return this;
+        }
+
+        ClassFileBuilder returnDouble(int flags, String name, String desc, double value) {
+            int c = doubleConst(value);
+            byte[] code = new byte[]{
+                    0x14, (byte) (c >> 8), (byte) c, // ldc2_w
+                    (byte) 0xAF // dreturn
+            };
+            methods.add(new MethodDef(flags, utf8(name), utf8(desc), 2, argLocals(flags, desc), code));
+            return this;
+        }
+
+        ClassFileBuilder returnNewObject(int flags, String name, String desc, String targetClass) {
+            int cls = classRef(targetClass);
+            int init = methodRef(targetClass, "<init>", "()V");
+            byte[] code = new byte[]{
+                    (byte) 0xBB, (byte) (cls >> 8), (byte) cls, // new
+                    0x59, // dup
+                    (byte) 0xB7, (byte) (init >> 8), (byte) init, // invokespecial <init>
+                    (byte) 0xB0 // areturn
+            };
+            methods.add(new MethodDef(flags, utf8(name), utf8(desc), 2, argLocals(flags, desc), code));
+            return this;
+        }
+
+        ClassFileBuilder throwIllegalState(int flags, String name, String desc, String message) {
+            int ex = classRef("java/lang/IllegalStateException");
+            int msg = stringConst(message);
+            int init = methodRef("java/lang/IllegalStateException", "<init>", "(Ljava/lang/String;)V");
+            byte[] code = new byte[]{
+                    (byte) 0xBB, (byte) (ex >> 8), (byte) ex, // new
+                    0x59, // dup
+                    0x13, (byte) (msg >> 8), (byte) msg, // ldc_w
+                    (byte) 0xB7, (byte) (init >> 8), (byte) init, // invokespecial
+                    (byte) 0xBF // athrow
+            };
+            methods.add(new MethodDef(flags, utf8(name), utf8(desc), 3, argLocals(flags, desc), code));
+            return this;
+        }
+
+        /** Adds `<init>(DDD)V` setting fields x, y, z (used for Vec3 constructor test). */
+        ClassFileBuilder vec3Ctor() {
+            int objInit = methodRef("java/lang/Object", "<init>", "()V");
+            int fx = fieldRef(internalName, "x", "D");
+            int fy = fieldRef(internalName, "y", "D");
+            int fz = fieldRef(internalName, "z", "D");
+            byte[] code = new byte[]{
+                    0x2A, (byte) 0xB7, (byte) (objInit >> 8), (byte) objInit, // super()
+                    0x2A, 0x27, (byte) 0xB5, (byte) (fx >> 8), (byte) fx,     // this.x = dload_1
+                    0x2A, 0x29, (byte) 0xB5, (byte) (fy >> 8), (byte) fy,     // this.y = dload_3
+                    0x2A, 0x18, 0x05, (byte) 0xB5, (byte) (fz >> 8), (byte) fz, // this.z = dload 5
+                    (byte) 0xB1 // return
+            };
+            methods.add(new MethodDef(ACC_PUBLIC, utf8("<init>"), utf8("(DDD)V"), 3, 7, code));
+            return this;
+        }
+
+        byte[] build() {
+            int thisCls = classRef(internalName);
+            int superCls = classRef("java/lang/Object");
+            int codeAttr = utf8("Code");
+            try {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                DataOutputStream out = new DataOutputStream(baos);
+                out.writeInt(0xCAFEBABE);
+                out.writeShort(0);
+                out.writeShort(65); // Java 21
+                out.writeShort(pool.size() + 1);
+                for (byte[] entry : pool) {
+                    if (entry != null) {
+                        out.write(entry);
+                    }
+                }
+                out.writeShort(ACC_PUBLIC | ACC_SUPER);
+                out.writeShort(thisCls);
+                out.writeShort(superCls);
+                out.writeShort(0); // interfaces
+                out.writeShort(fields.size());
+                for (int[] f : fields) {
+                    out.writeShort(f[0]);
+                    out.writeShort(f[1]);
+                    out.writeShort(f[2]);
+                    out.writeShort(0);
+                }
+                out.writeShort(methods.size());
+                for (MethodDef m : methods) {
+                    out.writeShort(m.flags);
+                    out.writeShort(m.nameIdx);
+                    out.writeShort(m.descIdx);
+                    out.writeShort(1); // Code attribute
+                    out.writeShort(codeAttr);
+                    out.writeInt(12 + m.code.length);
+                    out.writeShort(m.maxStack);
+                    out.writeShort(m.maxLocals);
+                    out.writeInt(m.code.length);
+                    out.write(m.code);
+                    out.writeShort(0); // exception_table_length
+                    out.writeShort(0); // attributes_count
+                }
+                out.writeShort(0); // class attributes
+                out.flush();
+                return baos.toByteArray();
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }
+    }
+
+    private static FixtureClassLoader customLoader(
+            ClassLoader parent,
+            String versionJson,
+            Map<String, byte[]> customClasses,
+            String... minimalInternalNames) {
+        Map<String, byte[]> classes = new HashMap<>();
+        for (String internal : minimalInternalNames) {
+            classes.put(internal.replace('/', '.'), minimalClassBytes(internal));
+        }
+        for (Map.Entry<String, byte[]> e : customClasses.entrySet()) {
+            classes.put(e.getKey().replace('/', '.'), e.getValue());
+        }
+        Map<String, byte[]> resources = new HashMap<>();
+        if (versionJson != null) {
+            resources.put("version.json", versionJson.getBytes(StandardCharsets.UTF_8));
+        }
+        return new FixtureClassLoader(parent, classes, resources);
     }
 
     /** Isolated classloader hosting synthetic classes and resources without touching AppClassLoader. */
@@ -409,6 +739,175 @@ public final class SessionHost {
             }
         });
 
-        System.out.println("mc-bridge Java 21 session & environment host passed; JVM remains alive");
+        // 4. MB-4 member resolution, signature checks, version-scoped symbols, version-specific
+        // type conversions, and session / classloader cache isolation & invalidation.
+        runMemberResolutionTests(app);
+
+        System.out.println("mc-bridge Java 21 session, environment & member cache host passed; JVM remains alive");
+    }
+
+    private static void runMemberResolutionTests(ClassLoader app) {
+        int PUB = ClassFileBuilder.ACC_PUBLIC;
+        int PUB_STATIC = ClassFileBuilder.ACC_PUBLIC | ClassFileBuilder.ACC_STATIC;
+
+        // 4a. 1.21 Standard Forge fixture with all 5 version-specific-type symbols, static
+        // members, constructor, 1.21-scoped packet method, and throwing method.
+        Map<String, byte[]> classes121 = new HashMap<>();
+        classes121.put("net/minecraft/client/Minecraft",
+                new ClassFileBuilder("net/minecraft/client/Minecraft")
+                        .returnNewObject(PUB_STATIC, "getInstance", "()Lnet/minecraft/client/Minecraft;",
+                                "net/minecraft/client/Minecraft")
+                        .build());
+        classes121.put("net/minecraft/world/entity/Entity",
+                new ClassFileBuilder("net/minecraft/world/entity/Entity")
+                        .field(PUB, "tickCount", "I")
+                        .field(PUB, "fallDistance", "F")
+                        .returnInt(PUB, "getId", "()I", 777)
+                        .throwIllegalState(PUB, "isAlive", "()Z", "boom from cached method")
+                        .build());
+        classes121.put("net/minecraft/world/level/GameType",
+                new ClassFileBuilder("net/minecraft/world/level/GameType")
+                        .field(PUB_STATIC, "SURVIVAL", "Lnet/minecraft/world/level/GameType;")
+                        .build());
+        classes121.put("net/minecraft/world/phys/Vec3",
+                new ClassFileBuilder("net/minecraft/world/phys/Vec3")
+                        .field(PUB, "x", "D")
+                        .field(PUB, "y", "D")
+                        .field(PUB, "z", "D")
+                        .vec3Ctor()
+                        .build());
+        classes121.put("net/minecraft/client/Camera",
+                new ClassFileBuilder("net/minecraft/client/Camera").build());
+        classes121.put("net/minecraft/client/renderer/GameRenderer",
+                new ClassFileBuilder("net/minecraft/client/renderer/GameRenderer")
+                        .returnDouble(PUB, "getFov", "(Lnet/minecraft/client/Camera;FZ)D", 72.5)
+                        .build());
+        classes121.put("net/minecraft/world/item/Item",
+                new ClassFileBuilder("net/minecraft/world/item/Item").build());
+        classes121.put("net/minecraft/world/item/ItemStack",
+                new ClassFileBuilder("net/minecraft/world/item/ItemStack")
+                        .returnNewObject(PUB, "getItem", "()Lnet/minecraft/world/item/Item;",
+                                "net/minecraft/world/item/Item")
+                        .build());
+        classes121.put("net/minecraft/world/item/ItemCooldowns",
+                new ClassFileBuilder("net/minecraft/world/item/ItemCooldowns")
+                        .requireNonNullArg1AndReturnFloat(PUB, "getCooldownPercent",
+                                "(Lnet/minecraft/world/item/Item;F)F", 0.75f)
+                        .build());
+        classes121.put("net/minecraft/network/protocol/game/ClientboundMoveEntityPacket",
+                new ClassFileBuilder("net/minecraft/network/protocol/game/ClientboundMoveEntityPacket")
+                        .returnByte(PUB, "getyRot", "()B", (byte) 64)
+                        .returnByte(PUB, "getxRot", "()B", (byte) -64)
+                        .build());
+        classes121.put("net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket",
+                new ClassFileBuilder("net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket")
+                        .returnDouble(PUB, "getXa", "()D", 1.25)
+                        .build());
+
+        ClassLoader forge121Boot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
+        ClassLoader forge121Members = customLoader(forge121Boot, versionJson("1.21"), classes121);
+        withActiveLoaders(new ClassLoader[]{forge121Members}, () -> {
+            if (!checkMemberResolution121()) {
+                throw new AssertionError("1.21 member resolution & conversion check failed");
+            }
+        });
+
+        // 4b. 1.21.11 Standard Forge fixture with 1.21.11 types and 1.21.11-only scoped symbols.
+        Map<String, byte[]> classes12111 = new HashMap<>();
+        classes12111.put("net/minecraft/client/Minecraft",
+                new ClassFileBuilder("net/minecraft/client/Minecraft").build());
+        classes12111.put("net/minecraft/world/entity/Entity",
+                new ClassFileBuilder("net/minecraft/world/entity/Entity")
+                        .field(PUB, "fallDistance", "D")
+                        .build());
+        classes12111.put("net/minecraft/client/Camera",
+                new ClassFileBuilder("net/minecraft/client/Camera").build());
+        classes12111.put("net/minecraft/client/renderer/GameRenderer",
+                new ClassFileBuilder("net/minecraft/client/renderer/GameRenderer")
+                        .returnFloat(PUB, "getFov", "(Lnet/minecraft/client/Camera;FZ)F", 85.25f)
+                        .build());
+        classes12111.put("net/minecraft/world/item/ItemStack",
+                new ClassFileBuilder("net/minecraft/world/item/ItemStack").build());
+        classes12111.put("net/minecraft/world/item/ItemCooldowns",
+                new ClassFileBuilder("net/minecraft/world/item/ItemCooldowns")
+                        .requireNonNullArg1AndReturnFloat(PUB, "getCooldownPercent",
+                                "(Lnet/minecraft/world/item/ItemStack;F)F", 0.25f)
+                        .build());
+        classes12111.put("net/minecraft/network/protocol/game/ClientboundMoveEntityPacket",
+                new ClassFileBuilder("net/minecraft/network/protocol/game/ClientboundMoveEntityPacket")
+                        .returnFloat(PUB, "getYRot", "()F", 135.5f)
+                        .returnFloat(PUB, "getXRot", "()F", -45.25f)
+                        .build());
+        classes12111.put("net/minecraft/world/entity/PositionMoveRotation",
+                new ClassFileBuilder("net/minecraft/world/entity/PositionMoveRotation")
+                        .returnFloat(PUB, "yRot", "()F", 42.5f)
+                        .build());
+
+        ClassLoader forge12111Boot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
+        ClassLoader forge12111Members = customLoader(forge12111Boot, versionJson("1.21.11"), classes12111);
+        withActiveLoaders(new ClassLoader[]{forge12111Members}, () -> {
+            if (!checkMemberResolution12111()) {
+                throw new AssertionError("1.21.11 member resolution & conversion check failed");
+            }
+        });
+
+        // 4c. Runtime signature mismatch fixture (wrong field type, wrong static flag, wrong method descriptor).
+        Map<String, byte[]> mismatchClasses = new HashMap<>();
+        mismatchClasses.put("net/minecraft/client/Minecraft",
+                new ClassFileBuilder("net/minecraft/client/Minecraft").build());
+        mismatchClasses.put("net/minecraft/world/entity/Entity",
+                new ClassFileBuilder("net/minecraft/world/entity/Entity")
+                        .field(PUB, "tickCount", "F")           // wrong type: float instead of int
+                        .field(PUB_STATIC, "xo", "D")           // wrong static flag: static instead of instance
+                        .returnFloat(PUB, "getId", "()F", 1.0f) // wrong return descriptor: ()F instead of ()I
+                        .returnInt(PUB_STATIC, "isAlive", "()Z", 1) // wrong static flag
+                        .build());
+
+        ClassLoader mismatchBoot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
+        ClassLoader mismatchLoader = customLoader(mismatchBoot, versionJson("1.21"), mismatchClasses);
+        withActiveLoaders(new ClassLoader[]{mismatchLoader}, () -> {
+            if (!checkSignatureMismatchAndAbsent()) {
+                throw new AssertionError("Signature mismatch and absent symbol check failed");
+            }
+        });
+
+        // 4d. Session switch and classloader switch / invalidation (two distinct isolated loaders).
+        ClassLoader switchBoot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
+        Map<String, byte[]> classesA = new HashMap<>();
+        classesA.put("net/minecraft/client/Minecraft",
+                new ClassFileBuilder("net/minecraft/client/Minecraft").build());
+        classesA.put("net/minecraft/world/entity/Entity",
+                new ClassFileBuilder("net/minecraft/world/entity/Entity")
+                        .returnInt(PUB, "getId", "()I", 101)
+                        .build());
+        ClassLoader loaderA = customLoader(switchBoot, versionJson("1.21"), classesA);
+
+        Map<String, byte[]> classesB = new HashMap<>();
+        classesB.put("net/minecraft/client/Minecraft",
+                new ClassFileBuilder("net/minecraft/client/Minecraft").build());
+        classesB.put("net/minecraft/world/entity/Entity",
+                new ClassFileBuilder("net/minecraft/world/entity/Entity")
+                        .returnInt(PUB, "getId", "()I", 202)
+                        .build());
+        ClassLoader loaderB = customLoader(switchBoot, versionJson("1.21"), classesB);
+
+        // Session 1 on loaderA -> disconnect -> Session 2 on loaderB.
+        withActiveLoaders(new ClassLoader[]{loaderA}, () -> {
+            if (!checkSessionCacheOnActiveLoader(101)) {
+                throw new AssertionError("Session 1 cache check on loaderA failed");
+            }
+        });
+        withActiveLoaders(new ClassLoader[]{loaderB}, () -> {
+            if (!checkSessionCacheOnActiveLoader(202)) {
+                throw new AssertionError("Session 2 cache check on loaderB failed");
+            }
+        });
+
+        // Classloader switch within an active session (loaderA -> loaderB).
+        withActiveLoaders(new ClassLoader[]{loaderA}, () -> {
+            if (!checkClassLoaderSwitch(loaderA, loaderB)) {
+                throw new AssertionError("ClassLoader switch & invalidation check failed");
+            }
+        });
     }
 }

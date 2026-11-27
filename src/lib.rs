@@ -9,6 +9,7 @@ compile_error!("mc-bridge targets Windows x64 only.");
 
 mod environment;
 mod error;
+mod members;
 mod session;
 
 pub use environment::Environment;

@@ -60,9 +60,18 @@ struct ProbeReport {
     versions: Vec<String>,
 }
 
-fn dataset() -> Result<&'static Dataset> {
+pub(crate) fn dataset() -> Result<&'static Dataset> {
     static DATASET: OnceLock<std::result::Result<Dataset, String>> = OnceLock::new();
-    match DATASET.get_or_init(|| Dataset::minecraft_v1().map_err(|e| e.to_string())) {
+    match DATASET.get_or_init(|| {
+        let ds = Dataset::minecraft_v1().map_err(|e| e.to_string())?;
+        if ds.data_version.get() < 2 {
+            return Err(format!(
+                "mc-mappings data_version {} is unsupported (requires >= 2)",
+                ds.data_version.get()
+            ));
+        }
+        Ok(ds)
+    }) {
         Ok(dataset) => Ok(dataset),
         Err(message) => Err(BridgeError::Mapping {
             symbol: "<dataset>".to_owned(),
@@ -310,7 +319,6 @@ pub(crate) fn detect_and_prove(env: &mut Env<'_>) -> Result<DetectedSession> {
 
 /// Loads a class by slash-separated JVM internal name through the given `ClassLoader`
 /// without running its static initializer (`Class.forName(dotted, false, loader)`).
-#[allow(dead_code)] // Used by MB-4 member resolution and the Java 21 technical host.
 pub(crate) fn load_class<'local>(
     env: &mut Env<'local>,
     loader: &JObject<'local>,
@@ -676,7 +684,7 @@ fn read_stream_bounded(env: &mut Env<'_>, stream: &JObject<'_>, max_bytes: usize
     Ok(out)
 }
 
-fn map_local_jni_error(env: &mut Env<'_>, error: jni::errors::Error) -> BridgeError {
+pub(crate) fn map_local_jni_error(env: &mut Env<'_>, error: jni::errors::Error) -> BridgeError {
     if let Some(throwable) = env.exception_occurred() {
         env.exception_clear();
         let (class, message) = describe_throwable(env, &throwable);
