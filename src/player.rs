@@ -469,34 +469,42 @@ pub(crate) fn read_entity(
 }
 
 fn read_equipment(game: &mut Mapped<'_, '_>, player: &JObject<'_>) -> Result<EquipmentInfo> {
-    let mut item = |slot| {
-        let key = game.static_object(slot)?;
-        let stack = game
-            .call(
-                player,
-                "minecraft.living_entity.get_item_by_slot",
-                &[JavaType::Object],
-                ReturnType::Object,
-                &[JValue::from(&key).as_jni()],
-            )?
-            .l()
-            .map_err(|error| map_local_jni_error(game.env, error))?;
-        read_item(game, &stack)
-    };
     Ok(EquipmentInfo {
-        main_hand: item("minecraft.equipment_slot.mainhand")?,
-        off_hand: item("minecraft.equipment_slot.offhand")?,
+        main_hand: read_equipment_slot(game, player, "minecraft.equipment_slot.mainhand")?,
+        off_hand: read_equipment_slot(game, player, "minecraft.equipment_slot.offhand")?,
         armor: [
-            item("minecraft.equipment_slot.feet")?,
-            item("minecraft.equipment_slot.legs")?,
-            item("minecraft.equipment_slot.chest")?,
-            item("minecraft.equipment_slot.head")?,
+            read_equipment_slot(game, player, "minecraft.equipment_slot.feet")?,
+            read_equipment_slot(game, player, "minecraft.equipment_slot.legs")?,
+            read_equipment_slot(game, player, "minecraft.equipment_slot.chest")?,
+            read_equipment_slot(game, player, "minecraft.equipment_slot.head")?,
         ],
     })
 }
 
-fn read_item(game: &mut Mapped<'_, '_>, stack: &JObject<'_>) -> Result<Option<ItemStackInfo>> {
-    if game.call_bool(stack, "minecraft.item_stack.is_empty")? {
+pub(crate) fn read_equipment_slot(
+    game: &mut Mapped<'_, '_>,
+    entity: &JObject<'_>,
+    slot: &str,
+) -> Result<Option<ItemStackInfo>> {
+    let key = game.static_object(slot)?;
+    let stack = game
+        .call(
+            entity,
+            "minecraft.living_entity.get_item_by_slot",
+            &[JavaType::Object],
+            ReturnType::Object,
+            &[JValue::from(&key).as_jni()],
+        )?
+        .l()
+        .map_err(|error| map_local_jni_error(game.env, error))?;
+    read_item(game, &stack)
+}
+
+pub(crate) fn read_item(
+    game: &mut Mapped<'_, '_>,
+    stack: &JObject<'_>,
+) -> Result<Option<ItemStackInfo>> {
+    if stack.is_null() || game.call_bool(stack, "minecraft.item_stack.is_empty")? {
         return Ok(None);
     }
     let item = game.call_object(stack, "minecraft.item_stack.get_item")?;

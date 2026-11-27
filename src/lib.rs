@@ -10,6 +10,7 @@ compile_error!("mc-bridge targets Windows x64 only.");
 mod dispatch;
 mod environment;
 mod error;
+mod inventory;
 mod mapped;
 mod members;
 mod player;
@@ -18,6 +19,7 @@ mod world;
 
 pub use environment::Environment;
 pub use error::{BridgeError, Result};
+pub use inventory::{ClickAction, InventorySnapshot, MenuSnapshot, ScreenKind};
 pub use mc_mappings::{Launcher, Loader};
 pub use player::{
     Aabb, EntitySnapshot, EquipmentInfo, GameMode, ItemStackInfo, PlayerSnapshot, Rotation, Vec3,

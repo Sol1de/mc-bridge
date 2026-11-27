@@ -11,6 +11,7 @@ import javax.tools.ToolProvider;
 final class PlayerFixture {
     private static native boolean checkPlayer(int stage, double fallDistance);
     private static native boolean checkWorld(int stage);
+    private static native boolean checkInventory(int stage);
 
     static void run(Path output, String version) throws Exception {
         boolean legacy = version.equals("1.21");
@@ -59,8 +60,19 @@ final class PlayerFixture {
                         : checkWorld(stage);
                 if (!passed) throw new AssertionError(version + " world stage " + stage);
             }
+            var inventoryStage = client.getMethod("inventoryStage", int.class);
+            var verifyInventory = client.getMethod("verifyInventory", int.class);
+            for (int stage = 0; stage <= 6; stage++) {
+                int scenario = stage;
+                render.submit(() -> inventoryStage.invoke(null, scenario)).get();
+                boolean passed = stage == 5
+                        ? render.submit(() -> checkInventory(scenario)).get()
+                        : checkInventory(stage);
+                if (!passed) throw new AssertionError(version + " inventory stage " + stage);
+                render.submit(() -> verifyInventory.invoke(null, scenario)).get();
+            }
         }
-        System.out.println(version + " player and world fixture OK");
+        System.out.println(version + " player, world and inventory fixture OK");
     }
 
     private static void check(boolean condition, String version, int stage) {
@@ -257,16 +269,21 @@ final class PlayerFixture {
         Map.entry("net/minecraft/client/Minecraft", """
             package net.minecraft.client;
             import java.util.concurrent.ExecutorService;
+            import net.minecraft.client.gui.screens.*;
+            import net.minecraft.client.gui.screens.inventory.*;
             import net.minecraft.client.multiplayer.*;
             import net.minecraft.client.player.LocalPlayer;
             import net.minecraft.util.thread.BlockableEventLoop;
             import net.minecraft.world.entity.Entity;
+            import net.minecraft.world.inventory.*;
+            import net.minecraft.world.item.ItemStack;
             import net.minecraft.world.phys.*;
             public class Minecraft extends BlockableEventLoop {
                 private static final Minecraft INSTANCE = new Minecraft();
                 public LocalPlayer player;
                 public ClientLevel level;
                 public HitResult hitResult;
+                public Screen screen;
                 public ClientPacketListener getConnection() { onGameThread(); return new ClientPacketListener(); }
                 public final MultiPlayerGameMode gameMode = new MultiPlayerGameMode();
                 public final MouseHandler mouseHandler = new MouseHandler();
@@ -313,6 +330,40 @@ final class PlayerFixture {
                         INSTANCE.hitResult = new EntityHitResult(INSTANCE.level.target);
                     }
                 }
+                public static void inventoryStage(int stage) {
+                    onGameThread();
+                    INSTANCE.gameMode.clicks = 0;
+                    switch (stage) {
+                        case 0 -> {
+                            INSTANCE.level = null;
+                            INSTANCE.player = null;
+                            INSTANCE.screen = new Screen();
+                        }
+                        case 1 -> {
+                            INSTANCE.level = new ClientLevel();
+                            INSTANCE.player = new LocalPlayer();
+                            INSTANCE.player.offhand = new ItemStack(3);
+                            INSTANCE.screen = null;
+                        }
+                        case 2 -> INSTANCE.screen = new ChatScreen();
+                        case 3 -> INSTANCE.screen = new InventoryScreen();
+                        case 4 -> INSTANCE.screen = new CreativeModeInventoryScreen();
+                        case 5 -> {
+                            INSTANCE.screen = new AbstractContainerScreen();
+                            INSTANCE.player.containerMenu = new AbstractContainerMenu(7, 9, 0, 4);
+                        }
+                        case 6 -> INSTANCE.player.containerMenu = null;
+                    }
+                }
+                public static void verifyInventory(int stage) {
+                    if (stage == 1 && (INSTANCE.player.inventory.selected != 5
+                            || INSTANCE.player.dropCalls != 2)) {
+                        throw new AssertionError("inventory mutation mismatch");
+                    }
+                    if (stage == 5 && INSTANCE.gameMode.clicks != 3) {
+                        throw new AssertionError("expected 3 synchronized menu clicks, got " + INSTANCE.gameMode.clicks);
+                    }
+                }
             }
             """),
         Map.entry("net/minecraft/client/MouseHandler", """
@@ -351,10 +402,20 @@ final class PlayerFixture {
             package net.minecraft.client.player;
             import net.minecraft.client.Minecraft;
             import net.minecraft.world.entity.player.Player;
+            import net.minecraft.world.item.ItemStack;
             public class LocalPlayer extends Player {
                 public boolean respawned;
+                public int dropCalls;
                 @Override public void setSprinting(boolean value) { Minecraft.onGameThread(); sprinting = value; }
                 public void respawn() { Minecraft.onGameThread(); respawned = true; }
+                public boolean drop(boolean entireStack) {
+                    Minecraft.onGameThread();
+                    dropCalls++;
+                    ItemStack cur = inventory.items[inventory.selected];
+                    if (cur.isEmpty()) return false;
+                    inventory.items[inventory.selected] = entireStack ? new ItemStack(0) : new ItemStack(cur.getCount() - 1);
+                    return true;
+                }
             }
             """),
         Map.entry("net/minecraft/client/multiplayer/ClientLevel", """
@@ -377,9 +438,32 @@ final class PlayerFixture {
             """),
         Map.entry("net/minecraft/client/multiplayer/MultiPlayerGameMode", """
             package net.minecraft.client.multiplayer;
+            import net.minecraft.client.Minecraft;
+            import net.minecraft.world.entity.player.Player;
+            import net.minecraft.world.inventory.ClickType;
+            import net.minecraft.world.item.ItemStack;
             import net.minecraft.world.level.GameType;
             public class MultiPlayerGameMode {
+                public int clicks;
                 public GameType getPlayerMode() { return GameType.CREATIVE; }
+                public void handleInventoryMouseClick(int containerId, int slotId, int button, ClickType clickType, Player player) {
+                    Minecraft.onGameThread();
+                    if (player.containerMenu == null || player.containerMenu.containerId != containerId) {
+                        throw new AssertionError("containerId mismatch");
+                    }
+                    clicks++;
+                    if (clickType == ClickType.PICKUP) {
+                        var slot = player.containerMenu.slots.get(slotId);
+                        ItemStack prev = slot.stack;
+                        slot.stack = player.containerMenu.carried;
+                        player.containerMenu.carried = prev;
+                    } else if (clickType == ClickType.SWAP && button == 40) {
+                        var slot = player.containerMenu.slots.get(slotId);
+                        ItemStack prev = slot.stack;
+                        slot.stack = player.offhand;
+                        player.offhand = prev;
+                    }
+                }
             }
             """),
         Map.entry("net/minecraft/world/level/GameType", """
@@ -447,6 +531,7 @@ final class PlayerFixture {
             public class LivingEntity extends Entity {
                 public float health = 17.0f;
                 public int hurtTime = 4;
+                public ItemStack offhand = new ItemStack(0);
                 @Override public boolean isAlive() { return health > 0; }
                 public float getHealth() { return health; }
                 public float getMaxHealth() { return 20.0f; }
@@ -455,6 +540,7 @@ final class PlayerFixture {
                 public boolean isUsingItem() { return true; }
                 public int getUseItemRemainingTicks() { return 7; }
                 public ItemStack getItemBySlot(EquipmentSlot slot) {
+                    if (slot == EquipmentSlot.OFFHAND) return offhand;
                     return new ItemStack(slot == EquipmentSlot.MAINHAND ? 1 : slot == EquipmentSlot.FEET ? 2 : 0);
                 }
             }
@@ -467,12 +553,87 @@ final class PlayerFixture {
             package net.minecraft.world.entity.player;
             import com.mojang.authlib.GameProfile;
             import net.minecraft.world.food.FoodData;
+            import net.minecraft.world.inventory.AbstractContainerMenu;
             public class Player extends net.minecraft.world.entity.LivingEntity {
+                public final Inventory inventory = new Inventory();
+                public AbstractContainerMenu containerMenu = new AbstractContainerMenu(0, 1, 0);
+                public Inventory getInventory() { return inventory; }
                 public GameProfile getGameProfile() { return new GameProfile(); }
                 public FoodData getFoodData() { return new FoodData(); }
                 public Abilities getAbilities() { return new Abilities(); }
                 public float getAttackStrengthScale(float partialTick) { return 0.625f + partialTick; }
             }
+            """),
+        Map.entry("net/minecraft/world/entity/player/Inventory", """
+            package net.minecraft.world.entity.player;
+            import net.minecraft.client.Minecraft;
+            import net.minecraft.world.item.ItemStack;
+            public class Inventory {
+                public int selected = 2;
+                public final ItemStack[] items = new ItemStack[36];
+                public Inventory() {
+                    for (int i = 0; i < items.length; i++) items[i] = new ItemStack(0);
+                    items[0] = new ItemStack(1);
+                    items[2] = new ItemStack(5);
+                    items[35] = new ItemStack(12);
+                }
+                public ItemStack getItem(int index) { Minecraft.onGameThread(); return items[index]; }
+                public int getContainerSize() { return 41; }
+            }
+            """),
+        Map.entry("net/minecraft/core/NonNullList", """
+            package net.minecraft.core;
+            import java.util.ArrayList;
+            public class NonNullList<E> extends ArrayList<E> {}
+            """),
+        Map.entry("net/minecraft/world/inventory/Slot", """
+            package net.minecraft.world.inventory;
+            import net.minecraft.world.item.ItemStack;
+            public class Slot {
+                public ItemStack stack;
+                public Slot(ItemStack stack) { this.stack = stack; }
+                public ItemStack getItem() { return stack; }
+            }
+            """),
+        Map.entry("net/minecraft/world/inventory/AbstractContainerMenu", """
+            package net.minecraft.world.inventory;
+            import net.minecraft.core.NonNullList;
+            import net.minecraft.world.item.ItemStack;
+            public class AbstractContainerMenu {
+                public final int containerId;
+                public final NonNullList<Slot> slots = new NonNullList<>();
+                public ItemStack carried = new ItemStack(0);
+                public AbstractContainerMenu(int containerId, int... counts) {
+                    this.containerId = containerId;
+                    for (int count : counts) slots.add(new Slot(new ItemStack(count)));
+                }
+                public ItemStack getCarried() { return carried; }
+            }
+            """),
+        Map.entry("net/minecraft/world/inventory/ClickType", """
+            package net.minecraft.world.inventory;
+            public enum ClickType { PICKUP, QUICK_MOVE, SWAP, THROW }
+            """),
+        Map.entry("net/minecraft/client/gui/screens/Screen", """
+            package net.minecraft.client.gui.screens;
+            public class Screen {}
+            """),
+        Map.entry("net/minecraft/client/gui/screens/ChatScreen", """
+            package net.minecraft.client.gui.screens;
+            public class ChatScreen extends Screen {}
+            """),
+        Map.entry("net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", """
+            package net.minecraft.client.gui.screens.inventory;
+            import net.minecraft.client.gui.screens.Screen;
+            public class AbstractContainerScreen extends Screen {}
+            """),
+        Map.entry("net/minecraft/client/gui/screens/inventory/InventoryScreen", """
+            package net.minecraft.client.gui.screens.inventory;
+            public class InventoryScreen extends AbstractContainerScreen {}
+            """),
+        Map.entry("net/minecraft/client/gui/screens/inventory/CreativeModeInventoryScreen", """
+            package net.minecraft.client.gui.screens.inventory;
+            public class CreativeModeInventoryScreen extends AbstractContainerScreen {}
             """),
         Map.entry("net/minecraft/world/entity/player/Abilities", """
             package net.minecraft.world.entity.player;

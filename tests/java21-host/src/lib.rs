@@ -39,6 +39,7 @@ use session::Session;
 use world::EntityHandle;
 
 mod hook_proof;
+mod inventory_fixture;
 #[path = "player.rs"]
 mod player_fixture;
 mod world_fixture;
