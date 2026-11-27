@@ -10,17 +10,22 @@ import javax.tools.ToolProvider;
 
 final class PlayerFixture {
     private static native boolean checkPlayer(int stage, double fallDistance);
+    private static native boolean checkWorld(int stage);
 
     static void run(Path output, String version) throws Exception {
         boolean legacy = version.equals("1.21");
+        String locationClass = legacy ? "ResourceLocation" : "Identifier";
         Path root = output.resolve(version);
         Path classes = Files.createDirectories(root.resolve("classes"));
         var args = new ArrayList<>(java.util.List.of("-d", classes.toString()));
         for (var fixture : SOURCES.entrySet()) {
-            Path file = root.resolve(fixture.getKey() + ".java");
+            Path file = root.resolve(fixture.getKey().replace("__RESOURCE__", locationClass) + ".java");
             Files.createDirectories(file.getParent());
             Files.writeString(file, fixture.getValue()
                     .replace("__FALL__", legacy ? "float fallDistance = 1.25f" : "double fallDistance = 1.234567890123")
+                    .replace("__LOCATION__", legacy ? "location" : "identifier")
+                    .replace("__RESOURCE__", locationClass)
+                    .replace("__ID__", legacy ? "getId" : "id")
                     .replace("__NAME__", legacy ? "getName" : "name"));
             args.add(file.toString());
         }
@@ -45,8 +50,17 @@ final class PlayerFixture {
                 render.submit(() -> verifyMethod.invoke(null, scenario)).get();
             }
             check(render.submit(() -> checkPlayer(4, distance)).get(), version, 4);
+            var worldStage = client.getMethod("worldStage", int.class);
+            for (int stage = 0; stage <= 8; stage++) {
+                int scenario = stage;
+                render.submit(() -> worldStage.invoke(null, scenario)).get();
+                boolean passed = stage == 4
+                        ? render.submit(() -> checkWorld(scenario)).get()
+                        : checkWorld(stage);
+                if (!passed) throw new AssertionError(version + " world stage " + stage);
+            }
         }
-        System.out.println(version + " local player fixture OK");
+        System.out.println(version + " player and world fixture OK");
     }
 
     private static void check(boolean condition, String version, int stage) {
@@ -54,6 +68,178 @@ final class PlayerFixture {
     }
 
     private static final Map<String, String> SOURCES = Map.ofEntries(
+        Map.entry("net/minecraft/resources/__RESOURCE__", """
+            package net.minecraft.resources;
+            public record __RESOURCE__(String value) {
+                @Override public String toString() { return value; }
+            }
+            """),
+        Map.entry("net/minecraft/resources/ResourceKey", """
+            package net.minecraft.resources;
+            public record ResourceKey(__RESOURCE__ __LOCATION__) {}
+            """),
+        Map.entry("net/minecraft/core/BlockPos", """
+            package net.minecraft.core;
+            public class BlockPos extends Vec3i {
+                public BlockPos(int x, int y, int z) { super(x, y, z); }
+            }
+            """),
+        Map.entry("net/minecraft/core/Vec3i", """
+            package net.minecraft.core;
+            public class Vec3i {
+                private final int x, y, z;
+                public Vec3i(int x, int y, int z) { this.x = x; this.y = y; this.z = z; }
+                public int getX() { return x; }
+                public int getY() { return y; }
+                public int getZ() { return z; }
+            }
+            """),
+        Map.entry("net/minecraft/core/Direction", """
+            package net.minecraft.core;
+            public enum Direction {
+                DOWN, UP;
+                public int get3DDataValue() { return ordinal(); }
+            }
+            """),
+        Map.entry("net/minecraft/world/phys/HitResult", """
+            package net.minecraft.world.phys;
+            public abstract class HitResult {
+                public enum Type { MISS, BLOCK, ENTITY }
+                protected final Vec3 location;
+                protected HitResult(Vec3 location) { this.location = location; }
+                public abstract Type getType();
+                public Vec3 getLocation() { return location; }
+            }
+            """),
+        Map.entry("net/minecraft/world/phys/BlockHitResult", """
+            package net.minecraft.world.phys;
+            import net.minecraft.core.*;
+            public class BlockHitResult extends HitResult {
+                private final Type type;
+                public BlockHitResult(Vec3 location, Type type) { super(location); this.type = type; }
+                public Type getType() { return type; }
+                public BlockPos getBlockPos() { return new BlockPos(0, -1, 0); }
+                public Direction getDirection() { return Direction.UP; }
+                public boolean isInside() { return false; }
+            }
+            """),
+        Map.entry("net/minecraft/world/phys/EntityHitResult", """
+            package net.minecraft.world.phys;
+            import net.minecraft.world.entity.Entity;
+            public class EntityHitResult extends HitResult {
+                private final Entity entity;
+                public EntityHitResult(Entity entity) { super(new Vec3(4, 5, -50)); this.entity = entity; }
+                public Type getType() { return Type.ENTITY; }
+                public Entity getEntity() { return entity; }
+            }
+            """),
+        Map.entry("net/minecraft/world/phys/shapes/VoxelShape", """
+            package net.minecraft.world.phys.shapes;
+            public record VoxelShape(boolean isEmpty) {}
+            """),
+        Map.entry("net/minecraft/world/level/material/FluidState", """
+            package net.minecraft.world.level.material;
+            public record FluidState(boolean isEmpty) {}
+            """),
+        Map.entry("net/minecraft/world/level/block/Block", """
+            package net.minecraft.world.level.block;
+            import net.minecraft.world.level.block.state.BlockBehaviour;
+            public class Block extends BlockBehaviour {
+                public Block(String name) { super(name); }
+            }
+            """),
+        Map.entry("net/minecraft/world/level/block/state/BlockBehaviour", """
+            package net.minecraft.world.level.block.state;
+            import net.minecraft.core.BlockPos;
+            import net.minecraft.world.level.BlockGetter;
+            import net.minecraft.world.level.block.Block;
+            import net.minecraft.world.level.material.FluidState;
+            import net.minecraft.world.phys.shapes.VoxelShape;
+            public class BlockBehaviour {
+                private final String name;
+                public BlockBehaviour(String name) { this.name = name; }
+                public String getDescriptionId() { return name; }
+                public static class BlockStateBase {
+                    private final boolean air;
+                    protected BlockStateBase(boolean air) { this.air = air; }
+                    public boolean isAir() { return air; }
+                    public boolean canBeReplaced() { return air; }
+                    public VoxelShape getCollisionShape(BlockGetter level, BlockPos pos) { return new VoxelShape(air); }
+                    public FluidState getFluidState() { return new FluidState(true); }
+                    public Block getBlock() { return new Block(air ? "block.minecraft.air" : "block.minecraft.stone"); }
+                }
+            }
+            """),
+        Map.entry("net/minecraft/world/level/block/state/BlockState", """
+            package net.minecraft.world.level.block.state;
+            public class BlockState extends BlockBehaviour.BlockStateBase {
+                public BlockState(boolean air) { super(air); }
+            }
+            """),
+        Map.entry("net/minecraft/world/level/BlockGetter", """
+            package net.minecraft.world.level;
+            import net.minecraft.world.phys.BlockHitResult;
+            public interface BlockGetter {
+                BlockHitResult clip(ClipContext context);
+            }
+            """),
+        Map.entry("net/minecraft/world/level/ClipContext", """
+            package net.minecraft.world.level;
+            import net.minecraft.world.entity.Entity;
+            import net.minecraft.world.phys.Vec3;
+            public record ClipContext(Vec3 from, Vec3 to, Block block, Fluid fluid, Entity player) {
+                public enum Block { COLLIDER, OUTLINE }
+                public enum Fluid { NONE, ANY }
+            }
+            """),
+        Map.entry("net/minecraft/world/level/Level", """
+            package net.minecraft.world.level;
+            import net.minecraft.client.Minecraft;
+            import net.minecraft.core.BlockPos;
+            import net.minecraft.resources.*;
+            import net.minecraft.world.level.block.state.BlockState;
+            import net.minecraft.world.phys.*;
+            public class Level implements BlockGetter {
+                public String dimension = "minecraft:overworld";
+                public ResourceKey dimension() {
+                    Minecraft.onGameThread();
+                    return new ResourceKey(new __RESOURCE__(dimension));
+                }
+                public BlockState getBlockState(BlockPos pos) {
+                    Minecraft.onGameThread();
+                    return new BlockState(pos.getY() >= 0);
+                }
+                public BlockHitResult clip(ClipContext context) {
+                    Minecraft.onGameThread();
+                    if (context.player() != Minecraft.getInstance().player) throw new AssertionError("wrong raycaster");
+                    boolean hit = context.block() == ClipContext.Block.OUTLINE && context.fluid() == ClipContext.Fluid.ANY;
+                    return new BlockHitResult(context.to(), hit ? HitResult.Type.BLOCK : HitResult.Type.MISS);
+                }
+            }
+            """),
+        Map.entry("net/minecraft/client/multiplayer/ClientPacketListener", """
+            package net.minecraft.client.multiplayer;
+            import java.util.*;
+            import net.minecraft.client.Minecraft;
+            import net.minecraft.network.chat.Component;
+            import net.minecraft.world.level.GameType;
+            public class ClientPacketListener {
+                public Collection<PlayerInfo> getOnlinePlayers() {
+                    Minecraft.onGameThread();
+                    return List.of(new PlayerInfo(GameType.CREATIVE, new Component()), new PlayerInfo(null, null));
+                }
+            }
+            """),
+        Map.entry("net/minecraft/client/multiplayer/PlayerInfo", """
+            package net.minecraft.client.multiplayer;
+            import com.mojang.authlib.GameProfile;
+            import net.minecraft.network.chat.Component;
+            import net.minecraft.world.level.GameType;
+            public record PlayerInfo(GameType getGameMode, Component getTabListDisplayName) {
+                public GameProfile getProfile() { return new GameProfile(); }
+                public int getLatency() { return 25; }
+            }
+            """),
         Map.entry("net/minecraftforge/fml/loading/FMLLoader", """
             package net.minecraftforge.fml.loading;
             public class FMLLoader {}
@@ -74,10 +260,14 @@ final class PlayerFixture {
             import net.minecraft.client.multiplayer.*;
             import net.minecraft.client.player.LocalPlayer;
             import net.minecraft.util.thread.BlockableEventLoop;
+            import net.minecraft.world.entity.Entity;
+            import net.minecraft.world.phys.*;
             public class Minecraft extends BlockableEventLoop {
                 private static final Minecraft INSTANCE = new Minecraft();
                 public LocalPlayer player;
                 public ClientLevel level;
+                public HitResult hitResult;
+                public ClientPacketListener getConnection() { onGameThread(); return new ClientPacketListener(); }
                 public final MultiPlayerGameMode gameMode = new MultiPlayerGameMode();
                 public final MouseHandler mouseHandler = new MouseHandler();
                 public final Options options = new Options();
@@ -103,6 +293,25 @@ final class PlayerFixture {
                         throw new AssertionError("incorrect mutation or lost queued mouse input");
                     }
                     if (stage == 3 && !player.respawned) throw new AssertionError("respawn not called");
+                }
+                public static void worldStage(int stage) {
+                    onGameThread();
+                    switch (stage) {
+                        case 0, 4 -> {
+                            INSTANCE.level = new ClientLevel();
+                            INSTANCE.player = new LocalPlayer();
+                        }
+                        case 1 -> INSTANCE.level.target.removed = true;
+                        case 2 -> INSTANCE.level.target = new Entity(58);
+                        case 3 -> INSTANCE.level.dimension = "minecraft:the_nether";
+                        case 5 -> { INSTANCE.level = null; INSTANCE.player = null; }
+                        case 6 -> { INSTANCE.level = new ClientLevel(); INSTANCE.player = new LocalPlayer(); }
+                        case 7 -> INSTANCE.level.target = new Entity(58);
+                    }
+                    if (stage == 0 || stage == 6) {
+                        INSTANCE.level.target.setPos(4, 5, -50);
+                        INSTANCE.hitResult = new EntityHitResult(INSTANCE.level.target);
+                    }
                 }
             }
             """),
@@ -150,7 +359,21 @@ final class PlayerFixture {
             """),
         Map.entry("net/minecraft/client/multiplayer/ClientLevel", """
             package net.minecraft.client.multiplayer;
-            public class ClientLevel {}
+            import java.util.List;
+            import net.minecraft.client.Minecraft;
+            import net.minecraft.world.entity.Entity;
+            import net.minecraft.world.level.Level;
+            public class ClientLevel extends Level {
+                public Entity target = new Entity(58);
+                public Iterable<Entity> entitiesForRendering() {
+                    Minecraft.onGameThread();
+                    return List.of(Minecraft.getInstance().player, target);
+                }
+                public Entity getEntity(int id) {
+                    Minecraft.onGameThread();
+                    return id == 57 ? Minecraft.getInstance().player : id == 58 ? target : null;
+                }
+            }
             """),
         Map.entry("net/minecraft/client/multiplayer/MultiPlayerGameMode", """
             package net.minecraft.client.multiplayer;
@@ -170,6 +393,10 @@ final class PlayerFixture {
             import net.minecraft.network.chat.Component;
             import net.minecraft.world.phys.*;
             public class Entity {
+                private final int id;
+                public boolean removed;
+                public Entity() { this(57); }
+                public Entity(int id) { this.id = id; }
                 public double xo = 1, yo = 2, zo = 3;
                 public float yRot, xRot, yRotO, xRotO;
                 public __FALL__;
@@ -177,7 +404,8 @@ final class PlayerFixture {
                 protected boolean sprinting;
                 private boolean grounded;
                 private Vec3 position = new Vec3(4, 5, 6), velocity = new Vec3(0, 0, 0);
-                public int getId() { Minecraft.onGameThread(); return 57; }
+                public int getId() { Minecraft.onGameThread(); return id; }
+                public boolean isRemoved() { Minecraft.onGameThread(); return removed; }
                 public UUID getUUID() { return new UUID(0xabcdefL, -1); }
                 public EntityType getType() { return new EntityType(); }
                 public double getX() { return position.x; }
@@ -259,7 +487,10 @@ final class PlayerFixture {
             """),
         Map.entry("com/mojang/authlib/GameProfile", """
             package com.mojang.authlib;
-            public class GameProfile { public String __NAME__() { return "FixturePlayer"; } }
+            public class GameProfile {
+                public String __NAME__() { return "FixturePlayer"; }
+                public java.util.UUID __ID__() { return new java.util.UUID(0xabcdefL, -1); }
+            }
             """),
         Map.entry("net/minecraft/network/chat/Component", """
             package net.minecraft.network.chat;

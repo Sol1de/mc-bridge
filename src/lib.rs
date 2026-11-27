@@ -14,6 +14,7 @@ mod mapped;
 mod members;
 mod player;
 mod session;
+mod world;
 
 pub use environment::Environment;
 pub use error::{BridgeError, Result};
@@ -22,3 +23,6 @@ pub use player::{
     Aabb, EntitySnapshot, EquipmentInfo, GameMode, ItemStackInfo, PlayerSnapshot, Rotation, Vec3,
 };
 pub use session::{Bridge, Session, SessionState};
+pub use world::{
+    BlockPos, BlockSample, Direction, EntityHandle, Hit, TabEntry, WorldGeneration, WorldInfo,
+};

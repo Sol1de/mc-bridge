@@ -1,5 +1,6 @@
 use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
 use crate::dispatch::Dispatcher;
+use crate::world::WorldCache;
 use jvm_link::jni::{
     self, Env,
     objects::{JClass, JObject},
@@ -113,6 +114,7 @@ pub struct Session {
     backend: Arc<Backend>,
     context: SessionContext,
     dispatcher: Arc<Dispatcher>,
+    pub(crate) world_cache: Arc<Mutex<WorldCache>>,
 }
 
 struct Lifecycle {
@@ -178,14 +180,24 @@ impl Session {
         let mut resources = std::mem::take(&mut guard.resources);
         drop(guard);
         let dispatcher = Arc::new(Dispatcher::default());
+        let world_cache = Arc::new(Mutex::new(WorldCache::default()));
         if context.members.is_some() {
             let dispatcher = dispatcher.clone();
             resources.push(move |backend| dispatcher.release(backend));
+            let world_cache = world_cache.clone();
+            resources.push(move |backend| {
+                backend.with_env(|_| {
+                    *world_cache.lock().unwrap_or_else(|error| error.into_inner()) =
+                        WorldCache::default();
+                    Ok(())
+                })
+            });
         }
         Ok(Self {
             backend: Arc::new(backend),
             context,
             dispatcher,
+            world_cache,
             lifecycle: Mutex::new(Lifecycle {
                 state: SessionState::Connected,
                 active: 0,

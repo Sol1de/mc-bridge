@@ -28,6 +28,74 @@ macro_rules! readers {
 }
 
 impl<'local> Mapped<'_, 'local> {
+    pub(crate) fn frame<T>(
+        &mut self,
+        capacity: usize,
+        operation: impl FnOnce(&mut Mapped<'_, '_>) -> Result<T>,
+    ) -> Result<T> {
+        let members = self.members;
+        self.env
+            .with_local_frame(capacity, |env| Ok(operation(&mut Mapped { env, members })))
+            .map_err(|error| map_local_jni_error(self.env, error))?
+    }
+
+    pub(crate) fn construct(
+        &mut self,
+        symbol: &str,
+        args: &[JavaType],
+        values: &[jvalue],
+    ) -> Result<JObject<'local>> {
+        let method = self.members.method(
+            self.env,
+            symbol,
+            ExpectedMethod::instance(args, ReturnType::Primitive(Primitive::Void)),
+        )?;
+        let owner = self.members.method_owner_class(self.env, &method)?;
+        let result = unsafe {
+            self.env
+                .new_object_unchecked(&owner, method.instance_id(symbol)?, values)
+        };
+        self.env.delete_local_ref(owner);
+        result.map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn same_object(
+        &mut self,
+        first: &JObject<'_>,
+        second: &JObject<'_>,
+    ) -> Result<bool> {
+        self.env
+            .is_same_object(first, second)
+            .map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn is_instance(&mut self, object: &JObject<'_>, symbol: &str) -> Result<bool> {
+        let class = self.members.class(self.env, symbol)?;
+        let result = self.env.is_instance_of(object, &class);
+        self.env.delete_local_ref(class);
+        result.map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn each(
+        &mut self,
+        iterable: &JObject<'_>,
+        capacity: usize,
+        mut visit: impl FnMut(&mut Mapped<'_, '_>, &JObject<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let iterator = self.external_object(iterable, c"iterator", "()Ljava/util/Iterator;")?;
+        while self
+            .external(&iterator, c"hasNext", "()Z")?
+            .z()
+            .map_err(|error| map_local_jni_error(self.env, error))?
+        {
+            self.frame(capacity, |game| {
+                let item = game.external_object(&iterator, c"next", "()Ljava/lang/Object;")?;
+                visit(game, &item)
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn client(&mut self) -> Result<JObject<'local>> {
         let symbol = "minecraft.client.get_instance";
         let class = self.members.class(self.env, "minecraft.client")?;

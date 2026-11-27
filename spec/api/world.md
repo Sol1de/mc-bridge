@@ -4,9 +4,26 @@
 
 | Type | Content | Units and ranges |
 | --- | --- | --- |
-| `WorldInfo` | `dimension: String` (resource location, e.g. `minecraft:overworld`) | — |
+| `WorldInfo` | `dimension: String` (resource location, e.g. `minecraft:overworld`), `generation: WorldGeneration` | generation identifies this session's observed client world |
 | `BlockSample` | `block_id: String` (translation key, e.g. `block.minecraft.stone`), `air`, `replaceable`, `collision_empty`, `fluid: bool` | `fluid` true when the block holds a non-empty fluid |
 | `TabEntry` | `name: String`, `uuid`, `latency_ms: i32`, `game_mode: Option<GameMode>`, `display_name: Option<String>` | — |
+
+## Snapshot and identity lifetime
+
+Each operation reads its result on the game thread in one dispatch. Returned data is owned
+and remains an unchanged sample after the call. Separate calls may sample different ticks
+or worlds. Entity and tab snapshots contain all entries reported by the client. Their size
+depends on the number of entries and the data each carries. A block cube contains exactly
+`(2 × radius + 1)³` samples, up to 274,625.
+
+World generations change when the client level object or dimension changes, after an observed
+absence of the level or local player, and on a new bridge session. The bridge checks for
+these changes when it runs world and local player operations. A numeric entity ID can be
+reused within a generation. Use an `EntityHandle` from a snapshot or entity hit to resolve
+the original entity. Each handle is tied to a generation and a particular Java entity object.
+The bridge clears its weak world and entity references when the world changes or the session
+closes. Enumeration drops entries for entities no longer tracked, and lookup drops an entry
+when the game reports the entity removed, replaced, or absent.
 
 ## Operations
 
@@ -30,14 +47,23 @@ Current client level.
   `living_entity.*`, `aabb.*`, `entity_type.get_description_id`, `component.get_string`,
   `player.get_game_profile`, `equipment_slot.*`, `living_entity.get_item_by_slot`
 
+### `entity(EntityHandle) -> Option<EntitySnapshot>`
+
+Resolves a previously sampled entity in the current client level.
+
+- **Out of world:** `None`
+- **Criteria:** removed entities and handles from older worlds or other sessions return `None`,
+  even when the ID and UUID have been reused. A closed session returns `Disconnected`.
+- **Symbols:** `client_level.get_entity`, `entity.is_removed`, same snapshot readers as `entities()`
+
 ### `hit() -> Option<Hit>`
 
 Current crosshair target (`Minecraft.hitResult`).
 
 - **Out of world:** `None`
-- **Criteria:** follows the crosshair
+- **Criteria:** follows the crosshair. An absent target or a stale entity target produces `Hit::Miss`.
 - **Symbols:** `client.hit_result`, `hit_result.*`, `hit_result_type.*`, `block_hit_result.*`,
-  `entity_hit_result.get_entity`, `block_pos.*`, `direction.*`
+  `entity_hit_result.get_entity`, `client_level.get_entity`, `block_pos.*`, `direction.*`
 
 ### `block(BlockPos) -> Option<BlockSample>`
 
@@ -50,10 +76,10 @@ One block state.
 
 ### `blocks(center, radius: u8) -> Option<Vec<(BlockPos, BlockSample)>>`
 
-Cube of side `2 × radius + 1`, x then z then y order.
+Cube of side `2 × radius + 1`, with x varying fastest, then z, then y.
 
 - **Out of world:** `None`
-- **Criteria:** `radius > 32` → `InvalidArgument`
+- **Criteria:** `radius > 32` or a cube extending outside the signed 32-bit coordinates → `InvalidArgument`
 - **Symbols:** as `block`
 
 ### `raycast(from, to: Vec3, blocks: bool, fluids: bool) -> Option<Hit>`
@@ -80,5 +106,7 @@ Tab list entries.
 | Test | Expected |
 | --- | --- |
 | Entity behind the camera | present in `entities()` |
+| Removed entity or reuse of its numeric ID | old handle resolves to `None` |
+| Dimension change, level replacement, or reconnect | handles from the previous generation resolve to `None` |
 | `hit()` | follows the crosshair |
 | `block()` on air and on stone | distinct samples (`air` true / false, `collision_empty`) |

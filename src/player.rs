@@ -53,6 +53,7 @@ pub struct EquipmentInfo {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntitySnapshot {
+    pub handle: crate::EntityHandle,
     pub entity_id: i32,
     /// Java UUID bits in standard high-to-low order.
     pub uuid: u128,
@@ -101,8 +102,10 @@ impl Session {
     /// Reads a single owned snapshot of the local player, or `None` outside a world.
     pub fn player(&self) -> Result<Option<PlayerSnapshot>> {
         let legacy_profile = self.environment().minecraft_version == "1.21";
-        self.with_player(move |game, client, player| {
-            read_player(game, client, player, legacy_profile)
+        self.with_world(move |game, client, _, player, world| {
+            let id = game.call_int(player, "minecraft.entity.get_id")?;
+            let handle = world.handle(game, player, id)?;
+            read_player(game, client, player, handle, legacy_profile)
         })
     }
 
@@ -245,18 +248,7 @@ impl Session {
         + Send
         + 'static,
     ) -> Result<Option<T>> {
-        self.with_game_thread(move |env, members, client| {
-            let mut game = Mapped { env, members };
-            let level = game.field_object(client, "minecraft.client.level")?;
-            if level.is_null() {
-                return Ok(None);
-            }
-            let player = game.field_object(client, "minecraft.client.player")?;
-            if player.is_null() {
-                return Ok(None);
-            }
-            operation(&mut game, client, &player).map(Some)
-        })
+        self.with_world(move |game, client, _, player, _| operation(game, client, player))
     }
 }
 
@@ -286,6 +278,7 @@ fn read_player<'local>(
     game: &mut Mapped<'_, 'local>,
     client: &JObject<'local>,
     player: &JObject<'local>,
+    handle: crate::EntityHandle,
     legacy_profile: bool,
 ) -> Result<PlayerSnapshot> {
     game.env
@@ -304,7 +297,7 @@ fn read_player<'local>(
         .f()
         .map_err(|error| map_local_jni_error(game.env, error))?;
     Ok(PlayerSnapshot {
-        entity: read_entity(game, player, legacy_profile)?,
+        entity: read_entity(game, player, handle, legacy_profile)?,
         max_health: game.call_float(player, "minecraft.living_entity.get_max_health")?,
         fall_distance: game.members.read_entity_fall_distance(game.env, player)?,
         food: game.call_int(&food, "minecraft.food_data.get_food_level")?,
@@ -328,6 +321,15 @@ fn read_game_mode(game: &mut Mapped<'_, '_>, client: &JObject<'_>) -> Result<Gam
         &controller,
         "minecraft.multi_player_game_mode.get_player_mode",
     )?;
+    read_mode(game, &mode)?.ok_or_else(|| BridgeError::Jvm {
+        message: "missing local player game mode".to_owned(),
+    })
+}
+
+pub(crate) fn read_mode(game: &mut Mapped<'_, '_>, mode: &JObject<'_>) -> Result<Option<GameMode>> {
+    if mode.is_null() {
+        return Ok(None);
+    }
     for (symbol, value) in [
         ("minecraft.game_type.survival", GameMode::Survival),
         ("minecraft.game_type.creative", GameMode::Creative),
@@ -335,48 +337,69 @@ fn read_game_mode(game: &mut Mapped<'_, '_>, client: &JObject<'_>) -> Result<Gam
         ("minecraft.game_type.spectator", GameMode::Spectator),
     ] {
         let constant = game.static_object(symbol)?;
-        if game
-            .env
-            .is_same_object(&mode, &constant)
-            .map_err(|error| map_local_jni_error(game.env, error))?
-        {
-            return Ok(value);
+        if game.same_object(mode, &constant)? {
+            return Ok(Some(value));
         }
     }
     Err(BridgeError::Jvm {
-        message: "unknown local player game mode".to_owned(),
+        message: "unknown game mode".to_owned(),
     })
 }
 
-fn read_entity<'local>(
-    game: &mut Mapped<'_, 'local>,
-    player: &JObject<'local>,
-    legacy_profile: bool,
-) -> Result<EntitySnapshot> {
-    let uuid = game.call_object(player, "minecraft.entity.get_uuid")?;
+pub(crate) fn read_uuid(game: &mut Mapped<'_, '_>, uuid: &JObject<'_>) -> Result<u128> {
     let high = game
-        .external(&uuid, c"getMostSignificantBits", "()J")?
+        .external(uuid, c"getMostSignificantBits", "()J")?
         .j()
         .map_err(|error| map_local_jni_error(game.env, error))?;
     let low = game
-        .external(&uuid, c"getLeastSignificantBits", "()J")?
+        .external(uuid, c"getLeastSignificantBits", "()J")?
         .j()
         .map_err(|error| map_local_jni_error(game.env, error))?;
+    Ok((u128::from(high as u64) << 64) | u128::from(low as u64))
+}
+
+pub(crate) fn profile_name(
+    game: &mut Mapped<'_, '_>,
+    profile: &JObject<'_>,
+    legacy: bool,
+) -> Result<String> {
+    let accessor = if legacy { c"getName" } else { c"name" };
+    let name = game.external_object(profile, accessor, "()Ljava/lang/String;")?;
+    game.string(name)
+}
+
+pub(crate) fn component_text(
+    game: &mut Mapped<'_, '_>,
+    component: &JObject<'_>,
+) -> Result<Option<String>> {
+    if component.is_null() {
+        return Ok(None);
+    }
+    let text = game.call_object(component, "minecraft.component.get_string")?;
+    game.string(text).map(Some)
+}
+
+pub(crate) fn read_entity(
+    game: &mut Mapped<'_, '_>,
+    player: &JObject<'_>,
+    handle: crate::EntityHandle,
+    legacy_profile: bool,
+) -> Result<EntitySnapshot> {
+    let uuid = game.call_object(player, "minecraft.entity.get_uuid")?;
+    let uuid = read_uuid(game, &uuid)?;
     let entity_type = game.call_object(player, "minecraft.entity.get_type")?;
     let type_id = game.call_object(&entity_type, "minecraft.entity_type.get_description_id")?;
     let velocity = game.call_object(player, "minecraft.entity.get_delta_movement")?;
     let aabb = game.call_object(player, "minecraft.entity.get_bounding_box")?;
     let custom_name = game.call_object(player, "minecraft.entity.get_custom_name")?;
-    let custom_name = if custom_name.is_null() {
-        None
+    let custom_name = component_text(game, &custom_name)?;
+    let profile_name = if game.is_instance(player, "minecraft.player")? {
+        let profile = game.call_object(player, "minecraft.player.get_game_profile")?;
+        Some(profile_name(game, &profile, legacy_profile)?)
     } else {
-        let name = game.call_object(&custom_name, "minecraft.component.get_string")?;
-        Some(game.string(name)?)
+        None
     };
-    let profile = game.call_object(player, "minecraft.player.get_game_profile")?;
-    let profile_name_accessor = if legacy_profile { c"getName" } else { c"name" };
-    let profile_name =
-        game.external_object(&profile, profile_name_accessor, "()Ljava/lang/String;")?;
+    let living = game.is_instance(player, "minecraft.living_entity")?;
     let vehicle = game.call_object(player, "minecraft.entity.get_vehicle")?;
     let vehicle_id = if vehicle.is_null() {
         None
@@ -384,8 +407,9 @@ fn read_entity<'local>(
         Some(game.call_int(&vehicle, "minecraft.entity.get_id")?)
     };
     Ok(EntitySnapshot {
-        entity_id: game.call_int(player, "minecraft.entity.get_id")?,
-        uuid: (u128::from(high as u64) << 64) | u128::from(low as u64),
+        handle,
+        entity_id: handle.entity_id(),
+        uuid,
         type_id: game.string(type_id)?,
         position: Vec3 {
             x: game.call_double(player, "minecraft.entity.get_x")?,
@@ -425,15 +449,21 @@ fn read_entity<'local>(
         sneaking: game.call_bool(player, "minecraft.entity.is_shift_key_down")?,
         sprinting: game.call_bool(player, "minecraft.entity.is_sprinting")?,
         swimming: game.call_bool(player, "minecraft.entity.is_swimming")?,
-        gliding: game.call_bool(player, "minecraft.living_entity.is_fall_flying")?,
+        gliding: living && game.call_bool(player, "minecraft.living_entity.is_fall_flying")?,
         invisible: game.call_bool(player, "minecraft.entity.is_invisible")?,
         glowing: game.call_bool(player, "minecraft.entity.is_currently_glowing")?,
         custom_name,
-        profile_name: Some(game.string(profile_name)?),
-        health: Some(game.call_float(player, "minecraft.living_entity.get_health")?),
-        absorption: Some(game.call_float(player, "minecraft.living_entity.get_absorption_amount")?),
-        hurt_time: Some(game.field_int(player, "minecraft.living_entity.hurt_time")?),
-        equipment: Some(read_equipment(game, player)?),
+        profile_name,
+        health: living
+            .then(|| game.call_float(player, "minecraft.living_entity.get_health"))
+            .transpose()?,
+        absorption: living
+            .then(|| game.call_float(player, "minecraft.living_entity.get_absorption_amount"))
+            .transpose()?,
+        hurt_time: living
+            .then(|| game.field_int(player, "minecraft.living_entity.hurt_time"))
+            .transpose()?,
+        equipment: living.then(|| read_equipment(game, player)).transpose()?,
         vehicle_id,
     })
 }

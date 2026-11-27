@@ -23,14 +23,25 @@ mod members;
 #[path = "../../../src/mapped.rs"]
 mod mapped;
 #[allow(dead_code)]
+#[path = "../../../src/player.rs"]
+mod player;
+#[allow(dead_code)]
 #[path = "../../../src/session.rs"]
 mod session;
+#[allow(dead_code)]
+#[path = "../../../src/world.rs"]
+mod world;
 
 use environment::Environment;
 use error::{BridgeError, Result};
+use player::{EntitySnapshot, GameMode, Vec3};
+use session::Session;
+use world::EntityHandle;
 
 mod hook_proof;
-mod player;
+#[path = "player.rs"]
+mod player_fixture;
+mod world_fixture;
 
 fn parse_launcher(s: &str) -> Launcher {
     match s {
