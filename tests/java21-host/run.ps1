@@ -27,7 +27,7 @@ if ($HookProof) {
     $manifest = Join-Path $outputDir 'hook-proof.mf'
     $agent = Join-Path $outputDir 'hook-proof.jar'
     "Premain-Class: HookHost`nCan-Retransform-Classes: true`n" | Set-Content -Encoding ascii $manifest
-    & "$JavaHome\bin\javac.exe" @asmExports -d $outputDir "$PSScriptRoot\HookHost.java" "$PSScriptRoot\HookTransform.java"
+    & "$JavaHome\bin\javac.exe" @asmExports -d $outputDir "$PSScriptRoot\HookHost.java" "$PSScriptRoot\HookTransform.java" "$PSScriptRoot\HookScheduler.java"
     if ($LASTEXITCODE -ne 0) { throw 'Technical hook host compilation failed' }
     & "$JavaHome\bin\jar.exe" cfm $agent $manifest -C $outputDir HookHost.class
     if ($LASTEXITCODE -ne 0) { throw 'Technical hook agent packaging failed' }

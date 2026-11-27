@@ -9,24 +9,30 @@ Run the dedicated Windows x64 Java 21 host from the repository root.
 Each of the ten configurations gets its own child classloader with classes generated from the
 owner, method name and descriptor returned by `mc-mappings`. The agent retransforms already
 loaded classes and HotSpot verifies the new method bodies. Run with `-HookArtifacts` to apply
-the same transformation to real class bytes. For ordinary client JARs, supplying
-`-HookArtifactLibraries` also loads the classes in the technical JVM and verifies live
-installation and restoration with their dependencies available.
+the same transformation to real class bytes. With `-HookArtifactLibraries`, the technical
+JVM loads the target classes, checks that their loader can resolve the trampoline, and verifies
+installation and restoration. It also submits a task through the artifact's real
+`BlockableEventLoop.execute` from a foreign thread and checks `isSameThread` before submission
+and during delivery. A small subclass supplies the owner thread and task readiness.
 
 ```powershell
 $mc = Join-Path $env:APPDATA '.minecraft'
-$artifacts = @(
-    "1.21/standard/none=$mc/versions/1.21/1.21.jar",
-    "1.21.11/standard/none=$mc/versions/1.21.11/1.21.11.jar"
-)
 .\tests\java21-host\run.ps1 -JavaHome 'C:\path\to\jdk-21' -HookProof `
-    -HookArtifacts $artifacts -HookArtifactLibraries "$mc/libraries"
+    -HookArtifacts "1.21/standard/none=$mc/versions/1.21/1.21.jar" `
+    -HookArtifactLibraries 'C:\path\to\1.21-classpath.txt'
 ```
 
+Use a UTF-8 classpath file with one JAR path per line, in runtime order. Paths can be
+relative to the file. The runner also accepts a directory containing a single compatible
+set of JARs. Run separately for profiles with different dependency versions. For Vanilla,
+the installed version JSON lists dependencies under `libraries[].downloads.artifact.path`.
+
 For Fabric, Forge or Lunar, use the corresponding `version/launcher/loader=path`
-and supply the runtime class names for that profile. Baked Lunar archives with dotted
-entries can be inspected directly with `-HookArtifacts`. Their cached bytes may still need
-loader processing before HotSpot can define them.
+and select an archive in that profile's runtime namespace. For the Fabric check, remap the
+official client JAR from `official` to `intermediary` using Tiny Remapper 0.11.2 and Fabric's
+version-specific `intermediary-<version>-v2.jar` mapping. For Forge, use the patched `-client.jar`
+produced by the installer. Baked Lunar archives with dotted entries can be inspected directly
+with `-HookArtifacts`.
 
 ## Mechanism
 
@@ -53,7 +59,9 @@ loader processing before HotSpot can define them.
   method bodies before closing the callback connection. A returning obsolete frame can
   still call the Java trampoline after a retransformation. Its generation makes it inert
   even if a new installation has started. The host exercises this by disconnecting and
-  reinstalling from inside the original tick body.
+  reinstalling from inside the original tick body. A separate case requests disconnect from
+  inside a JNI callback and verifies that the next game-loop turn releases the held packet
+  and closes the callback connection before another tick runs.
 
 ## JVMTI dependency
 
@@ -78,11 +86,14 @@ packets and discard its queue when it closes.
 
 | Coverage | Result |
 | --- | --- |
-| Ten mapping configurations, dedicated Java 21 JVM | Fixture tests pass for dispatch, reentrance, tick/pre-tick/frame order, each packet hook, and removal/reinstallation. |
-| Standard Vanilla 1.21 and 1.21.11 | Live installation and restoration verified by HotSpot on classes loaded from both real client JARs. |
-| Lunar, both versions with and without Fabric | Four local baked archives audited for exact targets and transformation. The raw 1.21 Fabric cache failed direct class definition, so the live proof requires Lunar's loader processing or post-loader class bytes. |
-| Standard Fabric and Forge, both versions | Synthetic profiles exercised. Runtime artifacts and loader interaction remain to be verified. |
+| Ten mapping configurations, dedicated Java 21 JVM | Fixtures pass for JNI dispatch, reentrance, tick/pre-tick/frame order, packet replacement and retention, and removal/reinstallation. All ten artifact sets pass the bytecode audit. |
+| Standard Vanilla 1.21 and 1.21.11 | Scheduler dispatch, trampoline visibility, installation and restoration pass in the technical JVM on both client JARs. |
+| Standard Fabric 1.21 and 1.21.11 | The same checks pass on both client JARs remapped to Intermediary. |
+| Standard Forge 1.21 and 1.21.11 | The same checks pass on the patched clients from Forge 51.0.0 and 61.2.5. |
+| Lunar 1.21 and 1.21.11 without Fabric | The scheduler probe passes on both caches. HotSpot rejects retransformation of the raw cached hook classes with `invalid class`. |
+| Lunar 1.21 and 1.21.11 with Fabric | HotSpot rejects direct definition of the cached scheduler class because a cached constructor declares zero local slots. |
 
 The title-screen fixture schedules ticks at a 50 ms period and checks one callback per
-tick at 20 ± 1 Hz. Minecraft timing in a running client, game-world packet effects and
-end-to-end behavior across the actual launcher/loader matrix remain open.
+tick at 20 ± 1 Hz. The Lunar live checks require class bytes after processing by its loader.
+Minecraft timing in a running client, game-world packet effects and end-to-end behavior
+under the launchers and loaders remain open.

@@ -68,14 +68,23 @@ public final class HookHost {
         check(configurations == 10 && artifacts.isEmpty(), "unexpected matrix");
     }
 
-    private static URL[] libraries(Path directory) throws Exception {
-        try (var files = Files.walk(directory)) {
-            var jars = files.filter(path -> Files.isRegularFile(path) && path.toString().endsWith(".jar"))
-                    .sorted().toList();
-            var urls = new URL[jars.size()];
-            for (int i = 0; i < urls.length; i++) urls[i] = jars.get(i).toUri().toURL();
-            return urls;
+    private static URL[] libraries(Path path) throws Exception {
+        List<Path> jars;
+        if (Files.isDirectory(path)) {
+            try (var files = Files.walk(path)) {
+                jars = files.filter(file -> Files.isRegularFile(file) && file.toString().endsWith(".jar"))
+                        .sorted().toList();
+            }
+        } else {
+            Path directory = path.toAbsolutePath().getParent();
+            jars = Files.readAllLines(path).stream().filter(line -> !line.isBlank()).map(directory::resolve).toList();
         }
+        var urls = new URL[jars.size()];
+        for (int i = 0; i < urls.length; i++) {
+            check(Files.isRegularFile(jars.get(i)), "missing artifact library " + jars.get(i));
+            urls[i] = jars.get(i).toUri().toURL();
+        }
+        return urls;
     }
 
     private static byte[] artifactClass(ZipFile zip, String owner) throws java.io.IOException {
@@ -97,7 +106,7 @@ public final class HookHost {
             System.out.println(profile + " artifact bytecode OK");
             if (libraries != null) verifyLoadedArtifact(zip, targets, libraries);
         }
-        if (libraries != null) System.out.println(profile + " artifact live install/restore OK");
+        if (libraries != null) System.out.println(profile + " artifact live dispatch/install/restore OK");
     }
 
     private static void verifyLoadedArtifact(ZipFile zip, Map<String, HookTransform.Target> targets, URL[] libraries)
@@ -110,7 +119,17 @@ public final class HookHost {
                     return defineClass(name, bytes, 0, bytes.length);
                 } catch (java.io.IOException e) { throw new ClassNotFoundException(name, e); }
             }
+
+            Class<?> schedulerType(Class<?> owner) {
+                byte[] bytes = HookScheduler.subclassBytes(owner);
+                return defineClass(null, bytes, 0, bytes.length);
+            }
         }) {
+            var same = targets.get("same");
+            var execute = targets.get("execute");
+            var loop = loader.loadClass(same.owner().replace('/', '.'));
+            check(loop.getClassLoader() == loader, "wrong artifact classloader for " + loop.getName());
+            HookScheduler.verify(loop, loader.schedulerType(loop), same.name(), execute.name());
             var hooks = new LinkedHashMap<Class<?>, List<HookTransform.Target>>();
             for (var entry : byOwner(targets).entrySet()) {
                 var methods = entry.getValue().stream().filter(HookTransform.Target::isHook).toList();
@@ -120,12 +139,20 @@ public final class HookHost {
             var owners = hooks.keySet().toArray(Class<?>[]::new);
             var transformer = new HookTransform(hooks, 0);
             instrumentation.addTransformer(transformer, true);
+            boolean retransformed = false;
             try {
                 instrumentation.retransformClasses(owners);
+                retransformed = true;
                 transformer.verifyInstalled();
+                for (var owner : owners) {
+                    check(owner.getClassLoader() == loader, "wrong artifact classloader for " + owner.getName());
+                    check(Class.forName(HookHost.class.getName(), false, owner.getClassLoader()) == HookHost.class
+                            && owner.getModule().canRead(HookHost.class.getModule()),
+                            "hook trampoline is not visible from " + owner.getName());
+                }
             } finally {
                 instrumentation.removeTransformer(transformer);
-                instrumentation.retransformClasses(owners);
+                if (retransformed) instrumentation.retransformClasses(owners);
             }
         }
     }
@@ -149,9 +176,11 @@ public final class HookHost {
     }
 
     public static int inline() {
-        check(fixture.sameThread(), "native callback on the wrong thread");
+        var f = fixture;
+        check(f.sameThread(), "native callback on the wrong thread");
         int[] value = { 0 };
-        fixture.dispatch(() -> value[0] = 42);
+        f.dispatch(() -> value[0] = 42);
+        if (f.insideNativeCallback != null) f.insideNativeCallback.run();
         return value[0];
     }
 
@@ -198,6 +227,7 @@ public final class HookHost {
                 else f.loop.execute((Runnable) argument);
                 return null;
             case "tick":
+                f.ticks++;
                 if (f.world && !f.riding) f.call("pre", f.player);
                 if (f.insideTick != null) f.insideTick.run();
                 return null;
@@ -232,9 +262,9 @@ public final class HookHost {
         private final List<Held> held = new ArrayList<>();
         private HookTransform transformer;
         private Held bypass;
-        private int generation, activeGeneration;
+        private int generation, activeGeneration, ticks;
         private boolean hold, world, riding;
-        private Runnable insideTick;
+        private Runnable insideTick, insideNativeCallback;
         private float crosshair;
 
         Fixture(Map<String, HookTransform.Target> targets, Map<String, String> classes) throws Exception {
@@ -385,20 +415,39 @@ public final class HookHost {
                 hold = false;
                 call("tick", client);
                 expect("pre", "send", "body:send:11", "tick");
-                remove();
+
+                hold = true;
+                call("send", listener, packet("outgoing", 6));
+                expect("send");
+                insideNativeCallback = () -> {
+                    // execute may run inline here, while jvm-link still owns the callback scope.
+                    loop.execute(this::remove);
+                    check(activeGeneration != 0, "disconnect ran inside its native callback");
+                };
+                call("frame", renderer, 0.5f);
+                insideNativeCallback = null;
+                expect("frame");
+                return null;
+            });
+            onGame(() -> {
+                check(transformer == null && activeGeneration == 0, "deferred disconnect did not finish");
+                call("tick", client);
+                expect("body:send:16", "body:send:1");
                 return null;
             });
         }
 
         private void verifyCadence() throws Exception {
+            int previousTicks = onGame(() -> ticks);
             var ticking = loop.scheduleAtFixedRate(() -> call("tick", client), 0, 50, TimeUnit.MILLISECONDS);
             try {
                 Thread.sleep(1100);
                 int count = onGame(() -> {
-                    int ticks = trace.size();
-                    check(trace.stream().allMatch("tick"::equals), "one event per title-screen tick");
+                    int observed = trace.size();
+                    check(observed == ticks - previousTicks && trace.stream().allMatch("tick"::equals),
+                            "one event per title-screen tick");
                     trace.clear();
-                    return ticks;
+                    return observed;
                 });
                 check(Math.abs(count - 22) <= 1, "fixture expected 20 ticks/s, got " + count + " in 1.1 s");
             } finally {
