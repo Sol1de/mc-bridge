@@ -1,4 +1,6 @@
-use crate::{BridgeError, Result, Session, environment::map_local_jni_error, mapped::Mapped};
+use crate::{
+    BridgeError, Key, Result, Session, environment::map_local_jni_error, input, mapped::Mapped,
+};
 use jvm_link::jni::{
     objects::{JObject, JValue},
     signature::{JavaType, Primitive, ReturnType},
@@ -197,11 +199,7 @@ impl Session {
 
     /// Holds or releases the logical Sneak key.
     pub fn set_sneaking(&self, sneaking: bool) -> Result<Option<()>> {
-        self.with_player(move |game, client, _| {
-            let options = game.field_object(client, "minecraft.client.options")?;
-            let key = game.field_object(&options, "minecraft.options.key_shift")?;
-            game.set_key_down(&key, sneaking)
-        })
+        self.with_player(move |game, client, _| input::set_key(game, client, Key::Sneak, sneaking))
     }
 
     /// Requests a respawn when the local player is dead.
@@ -238,7 +236,7 @@ impl Session {
         })
     }
 
-    fn with_player<T: Send + 'static>(
+    pub(crate) fn with_player<T: Send + 'static>(
         &self,
         operation: impl for<'local> FnOnce(
             &mut Mapped<'_, 'local>,

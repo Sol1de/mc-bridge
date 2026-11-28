@@ -1,0 +1,200 @@
+use crate::{
+    BridgeError, Result, Session,
+    environment::{jstr, map_local_jni_error, msig},
+    mapped::Mapped,
+};
+use jvm_link::jni::{
+    objects::{JObject, JObjectArray},
+    signature::{JavaType, Primitive},
+};
+
+/// Configurable keyboard and mouse bindings. Hotbar slots start at zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    Attack,
+    Use,
+    Forward,
+    Back,
+    Left,
+    Right,
+    Jump,
+    Sneak,
+    Sprint,
+    Drop,
+    SwapOffhand,
+    Hotbar(u8),
+}
+
+const KEYS: [(Key, &str); 11] = [
+    (Key::Attack, "minecraft.options.key_attack"),
+    (Key::Use, "minecraft.options.key_use"),
+    (Key::Forward, "minecraft.options.key_up"),
+    (Key::Back, "minecraft.options.key_down"),
+    (Key::Left, "minecraft.options.key_left"),
+    (Key::Right, "minecraft.options.key_right"),
+    (Key::Jump, "minecraft.options.key_jump"),
+    (Key::Sneak, "minecraft.options.key_shift"),
+    (Key::Sprint, "minecraft.options.key_sprint"),
+    (Key::Drop, "minecraft.options.key_drop"),
+    (Key::SwapOffhand, "minecraft.options.key_swap_offhand"),
+];
+const HOTBAR_SLOTS: u8 = 9;
+
+impl Session {
+    /// Returns the logical state of all supported bindings, including the nine hotbar slots.
+    pub fn input(&self) -> Result<Vec<(Key, bool)>> {
+        self.with_game_thread(|env, members, client| {
+            let mut game = Mapped { env, members };
+            let options = game.field_object(client, "minecraft.client.options")?;
+            KEYS.into_iter()
+                .map(|(key, _)| key)
+                .chain((0..HOTBAR_SLOTS).map(Key::Hotbar))
+                .map(|key| {
+                    game.frame(12, |game| {
+                        let binding = binding(game, &options, key)?;
+                        Ok((
+                            key,
+                            game.call_bool(&binding, "minecraft.key_mapping.is_down")?,
+                        ))
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Reads the physical state of the currently bound input from GLFW.
+    pub fn physical_key(&self, key: Key) -> Result<bool> {
+        validate_key(key)?;
+        self.with_game_thread(move |env, members, client| {
+            let mut game = Mapped { env, members };
+            let options = game.field_object(client, "minecraft.client.options")?;
+            let binding = binding(&mut game, &options, key)?;
+            let bound = game.field_object(&binding, "minecraft.key_mapping.key")?;
+            let mut code = game.call_int(&bound, "minecraft.input_constants_key.get_value")?;
+            if code < 0 {
+                return Ok(false);
+            }
+            let kind = game.call_object(&bound, "minecraft.input_constants_key.get_type")?;
+            let mouse = game.static_object("minecraft.input_constants_type.mouse")?;
+            let is_mouse = game.same_object(&kind, &mouse)?;
+            let glfw = members.class_by_runtime_name(game.env, "org/lwjgl/glfw/GLFW")?;
+            if !is_mouse {
+                let name = game.external_object(&kind, c"name", "()Ljava/lang/String;")?;
+                if game.string(name)? == "SCANCODE" {
+                    // GLFW polls key tokens, so translate a platform scancode back to its token.
+                    let mut token = None;
+                    for candidate in 32..=348 {
+                        let scancode = game
+                            .env
+                            .call_static_method(
+                                &glfw,
+                                jstr(c"glfwGetKeyScancode"),
+                                msig("(I)I").method_signature(),
+                                &[candidate.into()],
+                            )
+                            .and_then(|value| value.i())
+                            .map_err(|error| map_local_jni_error(game.env, error))?;
+                        if scancode == code {
+                            token = Some(candidate);
+                            break;
+                        }
+                    }
+                    let Some(token) = token else { return Ok(false) };
+                    code = token;
+                }
+            }
+            if (is_mouse && code > 7) || (!is_mouse && !(32..=348).contains(&code)) {
+                return Ok(false);
+            }
+            let window = game.call_object(client, "minecraft.client.get_window")?;
+            let handle = game.call_long(&window, "minecraft.window.get_window")?;
+            if handle == 0 {
+                return Ok(false);
+            }
+            let name = if is_mouse {
+                c"glfwGetMouseButton"
+            } else {
+                c"glfwGetKey"
+            };
+            let state = game
+                .env
+                .call_static_method(
+                    &glfw,
+                    jstr(name),
+                    msig("(JI)I").method_signature(),
+                    &[handle.into(), code.into()],
+                )
+                .and_then(|value| value.i())
+                .map_err(|error| map_local_jni_error(game.env, error))?;
+            Ok(state == 1)
+        })
+    }
+
+    /// Sets the logical state of a binding.
+    pub fn set_key(&self, key: Key, down: bool) -> Result<()> {
+        validate_key(key)?;
+        self.with_game_thread(move |env, members, client| {
+            set_key(&mut Mapped { env, members }, client, key, down)
+        })
+    }
+
+    /// Queues one press for the game to consume.
+    pub fn click_key(&self, key: Key) -> Result<()> {
+        validate_key(key)?;
+        self.with_game_thread(move |env, members, client| {
+            let mut game = Mapped { env, members };
+            let options = game.field_object(client, "minecraft.client.options")?;
+            let binding = binding(&mut game, &options, key)?;
+            let field = "minecraft.key_mapping.click_count";
+            let count = game.field_int(&binding, field)?.saturating_add(1);
+            game.write_fields(&binding, Primitive::Int, [(field, count.into())])
+        })
+    }
+}
+
+pub(crate) fn set_key(
+    game: &mut Mapped<'_, '_>,
+    client: &JObject<'_>,
+    key: Key,
+    down: bool,
+) -> Result<()> {
+    let options = game.field_object(client, "minecraft.client.options")?;
+    let binding = binding(game, &options, key)?;
+    game.set_key_down(&binding, down)
+}
+
+fn validate_key(key: Key) -> Result<()> {
+    if matches!(key, Key::Hotbar(slot) if slot >= HOTBAR_SLOTS) {
+        return Err(BridgeError::InvalidArgument {
+            argument: "key",
+            reason: "hotbar slot must be in 0..=8",
+        });
+    }
+    Ok(())
+}
+
+fn binding<'local>(
+    game: &mut Mapped<'_, 'local>,
+    options: &JObject<'_>,
+    key: Key,
+) -> Result<JObject<'local>> {
+    if let Key::Hotbar(slot) = key {
+        let hotbar = game.field_reference(
+            options,
+            "minecraft.options.key_hotbar_slots",
+            JavaType::Array,
+        )?;
+        let hotbar = game
+            .env
+            .cast_local::<JObjectArray>(hotbar)
+            .map_err(|error| map_local_jni_error(game.env, error))?;
+        return hotbar
+            .get_element(game.env, usize::from(slot))
+            .map_err(|error| map_local_jni_error(game.env, error));
+    }
+    let (_, symbol) = KEYS
+        .iter()
+        .find(|(candidate, _)| *candidate == key)
+        .expect("known binding");
+    game.field_object(options, symbol)
+}

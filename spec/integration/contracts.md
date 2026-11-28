@@ -29,6 +29,6 @@ which proves the selection.
 JDK, LWJGL, authlib and fastutil members are called by their own names and are not mc-mappings
 symbols: `Object.toString`, `Iterable.iterator`, `Iterator.hasNext/next`, `List.size/get`,
 `Map.values`, `UUID` bits, `Enum.name`, `Number.intValue/doubleValue`, `Double.valueOf`, fastutil
-`Object2IntMap.Entry` `getKey/getIntValue`, GLFW `glfwGetKey/glfwGetMouseButton`. `GameProfile`
+`Object2IntMap.Entry` `getKey/getIntValue`, GLFW `glfwGetKey/glfwGetMouseButton/glfwGetKeyScancode`. `GameProfile`
 differs by authlib version: `getName()`/`getId()` in 1.21 (authlib 6.0.54), record accessors
 `name()`/`id()` in 1.21.11 (authlib 7.0.61).

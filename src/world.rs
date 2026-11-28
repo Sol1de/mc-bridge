@@ -403,7 +403,7 @@ impl Session {
 const INT: JavaType = JavaType::Primitive(Primitive::Int);
 const DOUBLE: JavaType = JavaType::Primitive(Primitive::Double);
 
-fn object_call<'local, const N: usize>(
+pub(crate) fn object_call<'local, const N: usize>(
     game: &mut Mapped<'_, 'local>,
     receiver: &JObject<'_>,
     symbol: &str,
@@ -421,11 +421,25 @@ fn object_call<'local, const N: usize>(
     .map_err(|error| map_local_jni_error(game.env, error))
 }
 
-fn new_vec3<'local>(game: &mut Mapped<'_, 'local>, value: Vec3) -> Result<JObject<'local>> {
+pub(crate) fn new_vec3<'local>(
+    game: &mut Mapped<'_, 'local>,
+    value: Vec3,
+) -> Result<JObject<'local>> {
     game.construct(
         "minecraft.vec3.new",
         &[DOUBLE; 3],
         &[value.x, value.y, value.z].map(|axis| JValue::Double(axis).as_jni()),
+    )
+}
+
+pub(crate) fn new_block_pos<'local>(
+    game: &mut Mapped<'_, 'local>,
+    pos: BlockPos,
+) -> Result<JObject<'local>> {
+    game.construct(
+        "minecraft.block_pos.new",
+        &[INT; 3],
+        &[pos.x, pos.y, pos.z].map(|axis| JValue::Int(axis).as_jni()),
     )
 }
 
@@ -434,11 +448,7 @@ fn read_block(
     level: &JObject<'_>,
     pos: BlockPos,
 ) -> Result<BlockSample> {
-    let pos = game.construct(
-        "minecraft.block_pos.new",
-        &[INT; 3],
-        &[pos.x, pos.y, pos.z].map(|axis| JValue::Int(axis).as_jni()),
-    )?;
+    let pos = new_block_pos(game, pos)?;
     let state = object_call(
         game,
         level,

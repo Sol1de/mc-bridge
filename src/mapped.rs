@@ -164,6 +164,25 @@ impl<'local> Mapped<'_, 'local> {
             .map_err(|error| map_local_jni_error(self.env, error))
     }
 
+    pub(crate) fn call_static(
+        &mut self,
+        symbol: &str,
+        args: &[JavaType],
+        ret: ReturnType,
+        values: &[jvalue],
+    ) -> Result<JValueOwned<'local>> {
+        let method =
+            self.members
+                .method(self.env, symbol, ExpectedMethod::static_method(args, ret))?;
+        let owner = self.members.method_owner_class(self.env, &method)?;
+        let result = unsafe {
+            self.env
+                .call_static_method_unchecked(&owner, method.static_id(symbol)?, ret, values)
+        };
+        self.env.delete_local_ref(owner);
+        result.map_err(|error| map_local_jni_error(self.env, error))
+    }
+
     pub(crate) fn external(
         &mut self,
         object: &JObject<'_>,
@@ -211,7 +230,16 @@ impl<'local> Mapped<'_, 'local> {
         object: &JObject<'_>,
         symbol: &str,
     ) -> Result<JObject<'local>> {
-        self.read_field(object, symbol, JavaType::Object, ReturnType::Object)?
+        self.field_reference(object, symbol, JavaType::Object)
+    }
+
+    pub(crate) fn field_reference(
+        &mut self,
+        object: &JObject<'_>,
+        symbol: &str,
+        ty: JavaType,
+    ) -> Result<JObject<'local>> {
+        self.read_field(object, symbol, ty, ReturnType::Object)?
             .l()
             .map_err(|error| map_local_jni_error(self.env, error))
     }
@@ -296,14 +324,21 @@ impl<'local> Mapped<'_, 'local> {
         primitive: Primitive,
         writes: [(&str, JValue<'_>); N],
     ) -> Result<()> {
+        self.write_typed_fields(object, JavaType::Primitive(primitive), writes)
+    }
+
+    pub(crate) fn write_typed_fields<const N: usize>(
+        &mut self,
+        object: &JObject<'_>,
+        ty: JavaType,
+        writes: [(&str, JValue<'_>); N],
+    ) -> Result<()> {
         let mut fields = Vec::with_capacity(N);
         for (symbol, value) in writes {
             require_object(object, symbol)?;
-            let field = self.members.field(
-                self.env,
-                symbol,
-                ExpectedField::instance(JavaType::Primitive(primitive)),
-            )?;
+            let field = self
+                .members
+                .field(self.env, symbol, ExpectedField::instance(ty))?;
             fields.push((field.instance_id(symbol)?, value));
         }
         for (field, value) in fields {
@@ -318,8 +353,10 @@ impl<'local> Mapped<'_, 'local> {
         call_int, call_primitive, Int, i, i32;
         call_float, call_primitive, Float, f, f32;
         call_double, call_primitive, Double, d, f64;
+        call_long, call_primitive, Long, j, i64;
         field_bool, field_primitive, Boolean, z, bool;
         field_int, field_primitive, Int, i, i32;
+        field_float, field_primitive, Float, f, f32;
         field_double, field_primitive, Double, d, f64;
     }
 }

@@ -17,6 +17,9 @@ mod environment;
 #[allow(dead_code)]
 #[path = "../../../src/error.rs"]
 mod error;
+#[allow(dead_code)]
+#[path = "../../../src/input.rs"]
+mod input;
 #[path = "../../../src/members.rs"]
 mod members;
 #[allow(dead_code)]
@@ -34,11 +37,13 @@ mod world;
 
 use environment::Environment;
 use error::{BridgeError, Result};
+use input::Key;
 use player::{EntitySnapshot, GameMode, Vec3};
 use session::Session;
 use world::EntityHandle;
 
 mod hook_proof;
+mod actions_fixture;
 mod inventory_fixture;
 #[path = "player.rs"]
 mod player_fixture;

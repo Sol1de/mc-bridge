@@ -12,6 +12,7 @@ final class PlayerFixture {
     private static native boolean checkPlayer(int stage, double fallDistance);
     private static native boolean checkWorld(int stage);
     private static native boolean checkInventory(int stage);
+    private static native boolean checkActions(boolean inWorld);
     private static native boolean checkDisconnect();
 
     static void run(Path output, String version) throws Exception {
@@ -26,6 +27,8 @@ final class PlayerFixture {
             Files.writeString(file, fixture.getValue()
                     .replace("__FALL__", legacy ? "float fallDistance = 1.25f" : "double fallDistance = 1.234567890123")
                     .replace("__LOCATION__", legacy ? "location" : "identifier")
+                    .replace("__TIMER__", legacy ? "timer" : "deltaTracker")
+                    .replace("__WINDOW__", legacy ? "getWindow" : "handle")
                     .replace("__RESOURCE__", locationClass)
                     .replace("__ID__", legacy ? "getId" : "id")
                     .replace("__NAME__", legacy ? "getName" : "name"));
@@ -72,11 +75,18 @@ final class PlayerFixture {
                 if (!passed) throw new AssertionError(version + " inventory stage " + stage);
                 render.submit(() -> verifyInventory.invoke(null, scenario)).get();
             }
+            for (int stage = 0; stage <= 1; stage++) {
+                boolean inWorld = stage == 1;
+                render.submit(() -> inventoryStage.invoke(null, inWorld ? 1 : 0)).get();
+                if (!checkActions(inWorld)) throw new AssertionError(version + " actions fixture failed");
+                render.submit(() -> client.getMethod("verifyActions", boolean.class)
+                        .invoke(null, inWorld)).get();
+            }
             if (!checkDisconnect()) {
                 throw new AssertionError(version + " safe retryable disconnect failed");
             }
         }
-        System.out.println(version + " player, world, inventory and disconnect fixture OK");
+        System.out.println(version + " player, world, inventory, actions and disconnect fixture OK");
     }
 
     private static void check(boolean condition, String version, int stage) {
@@ -84,6 +94,68 @@ final class PlayerFixture {
     }
 
     private static final Map<String, String> SOURCES = Map.ofEntries(
+        Map.entry("com/mojang/blaze3d/platform/InputConstants", """
+            package com.mojang.blaze3d.platform;
+            public class InputConstants {
+                public enum Type { KEYSYM, SCANCODE, MOUSE }
+                public record Key(Type type, int value) {
+                    public Type getType() { return type; }
+                    public int getValue() { return value; }
+                }
+            }
+            """),
+        Map.entry("com/mojang/blaze3d/platform/Window", """
+            package com.mojang.blaze3d.platform;
+            public class Window {
+                public long __WINDOW__() { return 123; }
+            }
+            """),
+        Map.entry("org/lwjgl/glfw/GLFW", """
+            package org.lwjgl.glfw;
+            import net.minecraft.client.Minecraft;
+            public class GLFW {
+                public static int glfwGetMouseButton(long window, int button) {
+                    Minecraft.onGameThread();
+                    if (window != 123 || button != 0) throw new AssertionError("wrong GLFW arguments");
+                    return 1;
+                }
+            }
+            """),
+        Map.entry("net/minecraft/client/OptionInstance", """
+            package net.minecraft.client;
+            public class OptionInstance<T> {
+                private T value;
+                public OptionInstance(T value) { this.value = value; }
+                public T get() { return value; }
+            }
+            """),
+        Map.entry("net/minecraft/client/DeltaTracker", """
+            package net.minecraft.client;
+            public interface DeltaTracker {
+                class Timer implements DeltaTracker {
+                    private final float msPerTick;
+                    public Timer(float rate) { msPerTick = 1000.0f / rate; }
+                    public float milliseconds() { return msPerTick; }
+                }
+            }
+            """),
+        Map.entry("net/minecraft/world/TickRateManager", """
+            package net.minecraft.world;
+            import net.minecraft.client.Minecraft;
+            public class TickRateManager {
+                private float rate = 20.0f;
+                public void setTickRate(float rate) { Minecraft.onGameThread(); this.rate = rate; }
+                public float tickrate() { return rate; }
+            }
+            """),
+        Map.entry("net/minecraft/world/InteractionHand", """
+            package net.minecraft.world;
+            public enum InteractionHand { MAIN_HAND, OFF_HAND }
+            """),
+        Map.entry("net/minecraft/world/InteractionResult", """
+            package net.minecraft.world;
+            public class InteractionResult {}
+            """),
         Map.entry("net/minecraft/resources/__RESOURCE__", """
             package net.minecraft.resources;
             public record __RESOURCE__(String value) {
@@ -113,8 +185,9 @@ final class PlayerFixture {
         Map.entry("net/minecraft/core/Direction", """
             package net.minecraft.core;
             public enum Direction {
-                DOWN, UP;
+                DOWN, UP, NORTH, SOUTH, WEST, EAST;
                 public int get3DDataValue() { return ordinal(); }
+                public static Direction from3DDataValue(int value) { return values()[value]; }
             }
             """),
         Map.entry("net/minecraft/world/phys/HitResult", """
@@ -132,11 +205,26 @@ final class PlayerFixture {
             import net.minecraft.core.*;
             public class BlockHitResult extends HitResult {
                 private final Type type;
-                public BlockHitResult(Vec3 location, Type type) { super(location); this.type = type; }
+                private final BlockPos pos;
+                private final Direction face;
+                private final boolean inside;
+                public BlockHitResult(Vec3 location, Type type) {
+                    this(location, Direction.UP, new BlockPos(0, -1, 0), false, type);
+                }
+                public BlockHitResult(Vec3 location, Direction face, BlockPos pos, boolean inside) {
+                    this(location, face, pos, inside, Type.BLOCK);
+                }
+                private BlockHitResult(Vec3 location, Direction face, BlockPos pos, boolean inside, Type type) {
+                    super(location);
+                    this.type = type;
+                    this.pos = pos;
+                    this.face = face;
+                    this.inside = inside;
+                }
                 public Type getType() { return type; }
-                public BlockPos getBlockPos() { return new BlockPos(0, -1, 0); }
-                public Direction getDirection() { return Direction.UP; }
-                public boolean isInside() { return false; }
+                public BlockPos getBlockPos() { return pos; }
+                public Direction getDirection() { return face; }
+                public boolean isInside() { return inside; }
             }
             """),
         Map.entry("net/minecraft/world/phys/EntityHitResult", """
@@ -272,6 +360,7 @@ final class PlayerFixture {
             """),
         Map.entry("net/minecraft/client/Minecraft", """
             package net.minecraft.client;
+            import com.mojang.blaze3d.platform.Window;
             import java.util.concurrent.ExecutorService;
             import net.minecraft.client.gui.screens.*;
             import net.minecraft.client.gui.screens.inventory.*;
@@ -292,6 +381,9 @@ final class PlayerFixture {
                 public final MultiPlayerGameMode gameMode = new MultiPlayerGameMode();
                 public final MouseHandler mouseHandler = new MouseHandler();
                 public final Options options = new Options();
+                public final DeltaTracker.Timer __TIMER__ = new DeltaTracker.Timer(20.0f);
+                private int rightClickDelay, missTime;
+                public Window getWindow() { onGameThread(); return new Window(); }
                 public static Minecraft getInstance() { return INSTANCE; }
                 public static void onGameThread() {
                     if (!INSTANCE.isSameThread()) throw new AssertionError("wrong thread");
@@ -368,6 +460,23 @@ final class PlayerFixture {
                         throw new AssertionError("expected 3 synchronized menu clicks, got " + INSTANCE.gameMode.clicks);
                     }
                 }
+                public static void verifyActions(boolean inWorld) {
+                    onGameThread();
+                    if (INSTANCE.rightClickDelay != 4 || INSTANCE.missTime != 7
+                            || INSTANCE.options.keyAttack.clickCount != (inWorld ? 2 : 1)
+                            || INSTANCE.options.gamma().get() != 3.0
+                            || INSTANCE.__TIMER__.milliseconds() != 25.0f) {
+                        throw new AssertionError("client action state");
+                    }
+                    if (inWorld) {
+                        float interval = Math.max(INSTANCE.__TIMER__.milliseconds(),
+                                1000.0f / INSTANCE.level.tickRateManager().tickrate());
+                        if (1000.0f / interval != 40.0f || INSTANCE.gameMode.attacked != INSTANCE.level.target
+                                || INSTANCE.player.swings != 3 || !INSTANCE.gameMode.usedOnBlock) {
+                            throw new AssertionError("attack or effective tick interval");
+                        }
+                    }
+                }
             }
             """),
         Map.entry("net/minecraft/client/MouseHandler", """
@@ -388,6 +497,17 @@ final class PlayerFixture {
         Map.entry("net/minecraft/client/Options", """
             package net.minecraft.client;
             public class Options {
+                public final KeyMapping keyAttack = new KeyMapping();
+                public final KeyMapping keyUse = new KeyMapping(), keyUp = new KeyMapping(),
+                        keyDown = new KeyMapping(), keyLeft = new KeyMapping(), keyRight = new KeyMapping(),
+                        keyJump = new KeyMapping(), keySprint = new KeyMapping(), keyDrop = new KeyMapping(),
+                        keySwapOffhand = new KeyMapping();
+                public final KeyMapping[] keyHotbarSlots = java.util.stream.Stream.generate(KeyMapping::new)
+                        .limit(9).toArray(KeyMapping[]::new);
+                private final OptionInstance<Double> gamma = new OptionInstance<>(0.5);
+                public OptionInstance<Double> gamma() { return gamma; }
+                public OptionInstance<Double> sensitivity() { return new OptionInstance<>(0.75); }
+                public OptionInstance<Integer> fov() { return new OptionInstance<>(80); }
                 public final KeyMapping keyShift = new KeyMapping() {
                     @Override public void setDown(boolean pressed) {
                         if (pressed) super.setDown(!down);
@@ -397,8 +517,12 @@ final class PlayerFixture {
             """),
         Map.entry("net/minecraft/client/KeyMapping", """
             package net.minecraft.client;
+            import com.mojang.blaze3d.platform.InputConstants;
             public class KeyMapping {
                 public boolean down;
+                public int clickCount;
+                private final InputConstants.Key key = new InputConstants.Key(InputConstants.Type.MOUSE, 0);
+                public boolean isDown() { Minecraft.onGameThread(); return down; }
                 public void setDown(boolean pressed) { Minecraft.onGameThread(); down = pressed; }
             }
             """),
@@ -427,9 +551,12 @@ final class PlayerFixture {
             import java.util.List;
             import net.minecraft.client.Minecraft;
             import net.minecraft.world.entity.Entity;
+            import net.minecraft.world.TickRateManager;
             import net.minecraft.world.level.Level;
             public class ClientLevel extends Level {
                 public Entity target = new Entity(58);
+                private final TickRateManager rateManager = new TickRateManager();
+                public TickRateManager tickRateManager() { Minecraft.onGameThread(); return rateManager; }
                 public Iterable<Entity> entitiesForRendering() {
                     Minecraft.onGameThread();
                     return List.of(Minecraft.getInstance().player, target);
@@ -443,12 +570,51 @@ final class PlayerFixture {
         Map.entry("net/minecraft/client/multiplayer/MultiPlayerGameMode", """
             package net.minecraft.client.multiplayer;
             import net.minecraft.client.Minecraft;
+            import net.minecraft.client.player.LocalPlayer;
+            import net.minecraft.core.BlockPos;
+            import net.minecraft.core.Direction;
+            import net.minecraft.world.InteractionHand;
+            import net.minecraft.world.InteractionResult;
+            import net.minecraft.world.entity.Entity;
             import net.minecraft.world.entity.player.Player;
             import net.minecraft.world.inventory.ClickType;
             import net.minecraft.world.item.ItemStack;
             import net.minecraft.world.level.GameType;
+            import net.minecraft.world.phys.BlockHitResult;
             public class MultiPlayerGameMode {
                 public int clicks;
+                public Entity attacked;
+                public boolean usedOnBlock;
+                private boolean destroying;
+                private float destroyProgress;
+                public void attack(Player player, Entity target) {
+                    Minecraft.onGameThread();
+                    if (player.swings != 0) throw new AssertionError("swing preceded attack");
+                    attacked = target;
+                }
+                public InteractionResult useItemOn(LocalPlayer player, InteractionHand hand, BlockHitResult hit) {
+                    Minecraft.onGameThread();
+                    if (hand != InteractionHand.OFF_HAND || hit.getDirection() != Direction.NORTH
+                            || hit.getBlockPos().getY() != 65 || hit.getLocation().z != 2.25 || !hit.isInside()) {
+                        throw new AssertionError("block hit arguments");
+                    }
+                    usedOnBlock = true;
+                    return new InteractionResult();
+                }
+                public boolean startDestroyBlock(BlockPos pos, Direction face) {
+                    Minecraft.onGameThread();
+                    destroying = pos.getY() == 65 && face == Direction.NORTH;
+                    destroyProgress = 0.25f;
+                    return destroying;
+                }
+                public boolean continueDestroyBlock(BlockPos pos, Direction face) {
+                    Minecraft.onGameThread();
+                    if (!destroying || pos.getY() != 65 || face != Direction.NORTH) return false;
+                    destroyProgress += 0.25f;
+                    return true;
+                }
+                public void stopDestroyBlock() { Minecraft.onGameThread(); destroying = false; }
+                public boolean isDestroying() { Minecraft.onGameThread(); return destroying; }
                 public GameType getPlayerMode() { return GameType.CREATIVE; }
                 public void handleInventoryMouseClick(int containerId, int slotId, int button, ClickType clickType, Player player) {
                     Minecraft.onGameThread();
@@ -531,8 +697,16 @@ final class PlayerFixture {
             """),
         Map.entry("net/minecraft/world/entity/LivingEntity", """
             package net.minecraft.world.entity;
+            import net.minecraft.client.Minecraft;
+            import net.minecraft.world.InteractionHand;
             import net.minecraft.world.item.ItemStack;
             public class LivingEntity extends Entity {
+                public int swings;
+                public void swing(InteractionHand hand) {
+                    Minecraft.onGameThread();
+                    if (hand != InteractionHand.MAIN_HAND) throw new AssertionError("wrong attack hand");
+                    swings++;
+                }
                 public float health = 17.0f;
                 public int hurtTime = 4;
                 public ItemStack offhand = new ItemStack(0);

@@ -3,12 +3,15 @@
 Minecraft façade for native code running inside the game's JVM (Windows x64, Java 21), built on
 [jvm-link](https://github.com/Sol1de/jvm-link) and [mc-mappings](https://github.com/Sol1de/mc-mappings).
 
-Session bootstrap, game-thread dispatch, the local player API, and world and entity snapshots
-are implemented. mc-mappings `data_version` 2 provides every symbol the catalog names.
-See the [local player contract](spec/api/player.md) and the [world and entity contract](spec/api/world.md).
+The façade includes session bootstrap, game-thread dispatch, player, world, inventory, actions,
+input and client-state APIs. mc-mappings `data_version` 2 provides the catalog symbols.
 
-The Java 21 technical host exercises the player and world APIs on both Minecraft versions using
-isolated fixtures. Run it with `tests/java21-host/run.ps1 -JavaHome <JDK 21 path>`.
+The Java 21 technical host exercises both Minecraft versions with isolated fixtures. Run it with
+`tests/java21-host/run.ps1 -JavaHome <JDK 21 path>`.
+
+The camera evaluates FOV at the current tick endpoint. Tick scale updates the timer and the
+current level's tick rate at the time of the call. Exact render-frame FOV and automatic tick-rate
+reapplication on level or server ticking changes require the production frame and tick hooks.
 
 ## Specification
 
