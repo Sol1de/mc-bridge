@@ -3,8 +3,23 @@ package java.lang;
 public final class McBridgeHooks {
     private static final Object GATE = new Object();
     private static final ThreadLocal<Object> REPLACEMENT = new ThreadLocal<>();
+    private static final ThreadLocal<int[]> IN_TICK = new ThreadLocal<>();
     private static boolean registered;
     private static int inFlight;
+
+    public static void enterTick() {
+        int[] depth = IN_TICK.get();
+        if (depth == null) {
+            depth = new int[1];
+            IN_TICK.set(depth);
+        }
+        depth[0]++;
+    }
+
+    public static void exitTick() {
+        int[] depth = IN_TICK.get();
+        if (depth != null && depth[0] > 0) depth[0]--;
+    }
 
     static void enable() {
         synchronized (GATE) {
@@ -37,6 +52,10 @@ public final class McBridgeHooks {
     }
 
     public static void observe(long generation, int kind, float partial) {
+        if (kind == 2) {
+            int[] depth = IN_TICK.get();
+            if (depth != null && depth[0] > 0) return;
+        }
         synchronized (GATE) {
             if (!registered) return;
             inFlight++;

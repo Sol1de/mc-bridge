@@ -154,7 +154,8 @@ impl SessionPackets {
         let res = dispatcher.run_internal(backend, members, move |env, members, client| {
             let mut game = Mapped { env, members };
             let active_conn = game.call_object(client, "minecraft.client.get_connection")?;
-            let mut items = std::mem::take(&mut *pending_task.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut items =
+                std::mem::take(&mut *pending_task.lock().unwrap_or_else(|e| e.into_inner()));
             if active_conn.is_null() {
                 drop(items);
                 this.purge_stale_held(&mut game, &active_conn)?;
@@ -209,11 +210,7 @@ impl SessionPackets {
         res
     }
 
-    fn purge_stale_held(
-        &self,
-        game: &mut Mapped<'_, '_>,
-        active_conn: &JObject<'_>,
-    ) -> Result<()> {
+    fn purge_stale_held(&self, game: &mut Mapped<'_, '_>, active_conn: &JObject<'_>) -> Result<()> {
         let drained: Vec<HeldPacket> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.held.is_empty() {
@@ -282,10 +279,7 @@ impl SessionPackets {
             drop(entry);
             Ok(true)
         } else {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .bypass = Some(entry);
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).bypass = Some(entry);
             Ok(false)
         }
     }
@@ -457,7 +451,8 @@ fn handle_intercept(
         guards.push(op_guard);
         active_subs.push((sub, backend, members, packets));
     }
-    let Some((_, first_backend, first_members, first_packets)) = active_subs.first().cloned() else {
+    let Some((_, first_backend, first_members, first_packets)) = active_subs.first().cloned()
+    else {
         return 0;
     };
 
@@ -577,7 +572,13 @@ fn handle_intercept(
             };
 
             let replacement = if changed {
-                apply_mutation(&mut game, &packet, &orig_event, &working_event, move_player_flags)?
+                apply_mutation(
+                    &mut game,
+                    &packet,
+                    &orig_event,
+                    &working_event,
+                    move_player_flags,
+                )?
             } else {
                 None
             };
@@ -780,7 +781,10 @@ fn apply_mutation<'local>(
                 game.write_fields(
                     packet,
                     Primitive::Boolean,
-                    [("minecraft.move_player_packet.on_ground", (*on_ground).into())],
+                    [(
+                        "minecraft.move_player_packet.on_ground",
+                        (*on_ground).into(),
+                    )],
                 )?;
             }
             Ok(None)
@@ -828,8 +832,7 @@ fn decode_packet(
                 .members
                 .is_symbol_in_version("minecraft.teleport_entity_packet.change")
             {
-                let change =
-                    game.call_object(packet, "minecraft.teleport_entity_packet.change")?;
+                let change = game.call_object(packet, "minecraft.teleport_entity_packet.change")?;
                 let pos_obj =
                     game.call_object(&change, "minecraft.position_move_rotation.position")?;
                 let mut pos = read_vec3(game, &pos_obj)?;
@@ -856,14 +859,25 @@ fn decode_packet(
                                 let name =
                                     game.external_object(rel, c"name", "()Ljava/lang/String;")?;
                                 match game.string(name)?.as_str() {
-                                    "X" => pos.x += game.call_double(&entity, "minecraft.entity.get_x")?,
-                                    "Y" => pos.y += game.call_double(&entity, "minecraft.entity.get_y")?,
-                                    "Z" => pos.z += game.call_double(&entity, "minecraft.entity.get_z")?,
+                                    "X" => {
+                                        pos.x +=
+                                            game.call_double(&entity, "minecraft.entity.get_x")?
+                                    }
+                                    "Y" => {
+                                        pos.y +=
+                                            game.call_double(&entity, "minecraft.entity.get_y")?
+                                    }
+                                    "Z" => {
+                                        pos.z +=
+                                            game.call_double(&entity, "minecraft.entity.get_z")?
+                                    }
                                     "Y_ROT" => {
-                                        yaw += game.call_float(&entity, "minecraft.entity.get_y_rot")?;
+                                        yaw +=
+                                            game.call_float(&entity, "minecraft.entity.get_y_rot")?;
                                     }
                                     "X_ROT" => {
-                                        pitch += game.call_float(&entity, "minecraft.entity.get_x_rot")?;
+                                        pitch +=
+                                            game.call_float(&entity, "minecraft.entity.get_x_rot")?;
                                     }
                                     _ => {}
                                 }
@@ -977,8 +991,7 @@ fn decode_packet(
             let entity_id = game.call_int(packet, "minecraft.entity_position_sync_packet.id")?;
             let values =
                 game.call_object(packet, "minecraft.entity_position_sync_packet.values")?;
-            let pos_obj =
-                game.call_object(&values, "minecraft.position_move_rotation.position")?;
+            let pos_obj = game.call_object(&values, "minecraft.position_move_rotation.position")?;
             let position = read_vec3(game, &pos_obj)?;
             let rotation = Rotation {
                 yaw: game.call_float(&values, "minecraft.position_move_rotation.y_rot")?,

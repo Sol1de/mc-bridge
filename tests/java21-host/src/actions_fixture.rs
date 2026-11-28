@@ -7,7 +7,10 @@ use mc_bridge::{
     BlockPos, Bridge, BridgeError, Direction, Frame, GameOptions, GameTick, Hand, Hit, Key,
     PacketDecision, PacketEvent, PacketKind, Rotation, SessionState, UserInfo, Vec3,
 };
-use std::sync::{Arc, Barrier, Mutex, atomic::{AtomicUsize, Ordering}};
+use std::sync::{
+    Arc, Barrier, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 /// # Safety
@@ -272,13 +275,17 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
             .unwrap();
         let ev2 = events.clone();
         let tick_sub = session
-            .subscribe_ticks(move |t: GameTick| ev2.lock().unwrap().push(format!("tick:{}", t.index)))
+            .subscribe_ticks(move |t: GameTick| {
+                ev2.lock().unwrap().push(format!("tick:{}", t.index))
+            })
             .unwrap();
         let ev3 = events.clone();
         let frame_sub = session
             .subscribe_frames(move |f: Frame| {
                 assert!((0.0..1.0).contains(&f.partial_tick));
-                ev3.lock().unwrap().push(format!("frame:{:.3}", f.partial_tick));
+                ev3.lock()
+                    .unwrap()
+                    .push(format!("frame:{:.3}", f.partial_tick));
             })
             .unwrap();
 
@@ -346,7 +353,14 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
         call_stage(0);
         call_stage(0);
         assert_eq!(self_count.load(Ordering::SeqCst), 1);
-        assert!(!self_sub_holder.lock().unwrap().as_ref().unwrap().is_active());
+        assert!(
+            !self_sub_holder
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_active()
+        );
         drop(self_sub_holder);
 
         pre_sub.unsubscribe().unwrap();
@@ -358,6 +372,19 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
         tick_sub.unsubscribe().unwrap();
         call_stage(1);
         assert!(events.lock().unwrap().is_empty());
+
+        // Verify subscribe_frames alone ignores tick's pick(1.0f) and receives only rendered pick(0.625f).
+        let solo_frames = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let solo_cb = solo_frames.clone();
+        let solo_frame_sub = session
+            .subscribe_frames(move |f: Frame| solo_cb.lock().unwrap().push(f.partial_tick))
+            .unwrap();
+        call_stage(1);
+        assert_eq!(*solo_frames.lock().unwrap(), vec![0.625]);
+        solo_frames.lock().unwrap().clear();
+        call_stage(3);
+        assert_eq!(*solo_frames.lock().unwrap(), vec![0.625]);
+        solo_frame_sub.unsubscribe().unwrap();
 
         let drop_count = Arc::new(AtomicUsize::new(0));
         let drop_count_cb = drop_count.clone();

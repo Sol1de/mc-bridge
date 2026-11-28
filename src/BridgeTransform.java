@@ -18,6 +18,7 @@ final class BridgeTransform extends ClassVisitor {
     static final int OBSERVE_EXIT = 3;
     static final int OBSERVE_FRAME = 4;
     static final int INTERCEPT = 5;
+    static final int TICK_GUARD = 6;
 
     private record Spec(int kind, String name, String descriptor, long generation,
                         int hookKind, String extra1, String extra2) {
@@ -87,6 +88,7 @@ final class BridgeTransform extends ClassVisitor {
         private final String methodDescriptor;
         private int worldFov = -1;
         private int partialTick = -1;
+        private Label tickTryStart;
 
         HookAdvice(MethodVisitor method, int access, String name, String descriptor, List<Spec> active) {
             super(ASM9, method, access, name, descriptor);
@@ -111,6 +113,13 @@ final class BridgeTransform extends ClassVisitor {
                         }
                     }
                     case OBSERVE_ENTER -> callObserve(spec.generation, spec.hookKind, -1);
+                    case TICK_GUARD -> {
+                        if (tickTryStart == null) {
+                            mv.visitMethodInsn(INVOKESTATIC, "java/lang/McBridgeHooks", "enterTick", "()V", false);
+                            tickTryStart = new Label();
+                            mv.visitLabel(tickTryStart);
+                        }
+                    }
                     case INTERCEPT -> {
                         var packet = Type.getArgumentTypes(methodDescriptor)[0].getInternalName();
                         var proceed = new Label();
@@ -136,6 +145,9 @@ final class BridgeTransform extends ClassVisitor {
         }
 
         @Override protected void onMethodExit(int opcode) {
+            if (opcode == RETURN && tickTryStart != null) {
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/McBridgeHooks", "exitTick", "()V", false);
+            }
             for (var spec : active) {
                 switch (spec.kind) {
                     case TIMING_TICK -> {
@@ -169,6 +181,20 @@ final class BridgeTransform extends ClassVisitor {
                     default -> { }
                 }
             }
+        }
+
+        @Override public void visitMaxs(int maxStack, int maxLocals) {
+            if (tickTryStart != null) {
+                var tickTryEnd = new Label();
+                var tickCatch = new Label();
+                mv.visitLabel(tickTryEnd);
+                mv.visitTryCatchBlock(tickTryStart, tickTryEnd, tickCatch, null);
+                mv.visitLabel(tickCatch);
+                mv.visitFrame(F_NEW, 0, new Object[0], 1, new Object[] { "java/lang/Throwable" });
+                mv.visitMethodInsn(INVOKESTATIC, "java/lang/McBridgeHooks", "exitTick", "()V", false);
+                mv.visitInsn(ATHROW);
+            }
+            super.visitMaxs(maxStack, maxLocals);
         }
 
         private void callObserve(long generation, int observeKind, int partialLocal) {

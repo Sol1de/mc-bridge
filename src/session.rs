@@ -254,12 +254,8 @@ impl Session {
         let timing_hooks = Arc::new(TimingHooks::default());
         let hooks = Arc::new(SessionHooks::default());
         let arc_backend = Arc::new(backend);
-        let packets = SessionPackets::new(
-            &arc_backend,
-            context.members.as_ref(),
-            &dispatcher,
-            &hooks,
-        );
+        let packets =
+            SessionPackets::new(&arc_backend, context.members.as_ref(), &dispatcher, &hooks);
         if let Some(members) = &context.members {
             // LIFO release order: subscriptions, packets, timing hooks, dispatcher, world cache, member cache and JVM.
             let world_cache = world_cache.clone();

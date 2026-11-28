@@ -615,6 +615,7 @@ final class PlayerFixture {
                 private int rightClickDelay, missTime;
                 public final java.util.List<String> hookTrace = new java.util.ArrayList<>();
                 public boolean riding;
+                public boolean throwInTick;
                 public Window getWindow() { onGameThread(); return new Window(); }
                 public static Minecraft getInstance() { return INSTANCE; }
                 public static void onGameThread() {
@@ -714,6 +715,13 @@ final class PlayerFixture {
                     if (player != null && level != null && !riding) {
                         player.sendPosition();
                     }
+                    if (player != null && level != null) {
+                        gameRenderer.pick(1.0f);
+                    }
+                    if (throwInTick) {
+                        throwInTick = false;
+                        throw new IllegalStateException("tick failure");
+                    }
                     hookTrace.add("tick");
                 }
                 public static void runSubscriptionStage(ExecutorService executor, int stage) throws Exception {
@@ -741,6 +749,19 @@ final class PlayerFixture {
                             INSTANCE.riding = true;
                             INSTANCE.tick();
                             INSTANCE.gameRenderer.pick(0.875f);
+                        }
+                        case 3 -> {
+                            INSTANCE.level = new ClientLevel();
+                            INSTANCE.player = new LocalPlayer();
+                            INSTANCE.riding = false;
+                            INSTANCE.throwInTick = true;
+                            try {
+                                INSTANCE.tick();
+                                throw new AssertionError("expected tick to throw");
+                            } catch (IllegalStateException expected) {
+                                // Expected: TICK_GUARD catch-all must decrement IN_TICK on unwind.
+                            }
+                            INSTANCE.gameRenderer.pick(0.625f);
                         }
                         default -> throw new AssertionError("unknown subscription stage " + stage);
                     }

@@ -37,6 +37,8 @@ mod win32 {
     }
 }
 
+/// # Safety
+/// Invoked by the Windows loader on `DLL_PROCESS_ATTACH` / `DLL_PROCESS_DETACH` with a valid module handle.
 #[cfg(all(windows, not(test)))]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(
@@ -124,7 +126,7 @@ struct CapResult {
 #[cfg_attr(test, allow(dead_code))]
 #[derive(Default)]
 struct AgentState {
-    session: Option<Session>,
+    session: Option<Arc<Session>>,
     stale_handle: Option<EntityHandle>,
 }
 
@@ -314,7 +316,13 @@ fn write_reports(dir: &Path, report: &Report) {
     let safe_id: String = report
         .id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let _ = write_atomic(&dir.join(format!("report-{safe_id}.json")), &json);
     let _ = write_atomic(&dir.join(format!("report-{safe_id}.txt")), &txt);
@@ -344,11 +352,13 @@ fn execute_command(state: &mut AgentState, cmd: &Command) -> Report {
         Stage::Shutdown => "shutdown",
     };
 
-    if matches!(cmd.stage, Stage::Connect | Stage::TitleScreen | Stage::InWorld)
-        && state.session.is_none()
+    if matches!(
+        cmd.stage,
+        Stage::Connect | Stage::TitleScreen | Stage::InWorld
+    ) && state.session.is_none()
     {
         match unsafe { Bridge::connect() } {
-            Ok(session) => state.session = Some(session),
+            Ok(session) => state.session = Some(Arc::new(session)),
             Err(err) => {
                 let mut report = Report::new(&cmd.id, stage_name, "unconnected".into());
                 report.fail("Bridge::connect", err.to_string());
@@ -392,7 +402,11 @@ fn execute_command(state: &mut AgentState, cmd: &Command) -> Report {
             }
             match unsafe { Bridge::connect() } {
                 Ok(session) => {
-                    report.pass("Bridge::connect(reconnect)", session.environment().to_string());
+                    let session = Arc::new(session);
+                    report.pass(
+                        "Bridge::connect(reconnect)",
+                        session.environment().to_string(),
+                    );
                     run_session_basics(&session, &mut report);
                     let ticks = Arc::new(AtomicUsize::new(0));
                     let ticks_cb = ticks.clone();
@@ -413,18 +427,15 @@ fn execute_command(state: &mut AgentState, cmd: &Command) -> Report {
                     }
                     if let Some(old_handle) = state.stale_handle {
                         match session.entity(old_handle) {
-                            Ok(None) => report.pass(
-                                "entity(stale_handle_after_reconnect)",
-                                "returned Ok(None)",
-                            ),
+                            Ok(None) => report
+                                .pass("entity(stale_handle_after_reconnect)", "returned Ok(None)"),
                             Ok(Some(_)) => report.fail(
                                 "entity(stale_handle_after_reconnect)",
                                 "stale handle resolved after reconnect",
                             ),
-                            Err(err) => report.fail(
-                                "entity(stale_handle_after_reconnect)",
-                                err.to_string(),
-                            ),
+                            Err(err) => {
+                                report.fail("entity(stale_handle_after_reconnect)", err.to_string())
+                            }
                         }
                     } else {
                         report.skip(
@@ -464,16 +475,13 @@ fn run_session_basics(session: &Session, report: &mut Report) {
     report.pass("Session::environment", session.environment().to_string());
     report.check(
         "Session::user",
-        session
-            .user()
-            .map_err(|e| e.to_string())
-            .and_then(|u| {
-                if u.name.is_empty() || u.uuid == 0 {
-                    Err(format!("unexpected empty user info: {u:?}"))
-                } else {
-                    Ok(format!("{} ({:#034x})", u.name, u.uuid))
-                }
-            }),
+        session.user().map_err(|e| e.to_string()).and_then(|u| {
+            if u.name.is_empty() || u.uuid == 0 {
+                Err(format!("unexpected empty user info: {u:?}"))
+            } else {
+                Ok(format!("{} ({:#034x})", u.name, u.uuid))
+            }
+        }),
     );
     report.check(
         "Session::run_on_game_thread",
@@ -491,12 +499,15 @@ fn run_session_basics(session: &Session, report: &mut Report) {
 }
 
 #[cfg_attr(test, allow(dead_code))]
-fn run_title_screen(session: &Session, report: &mut Report) {
+fn run_title_screen(session: &Arc<Session>, report: &mut Report) {
     run_session_basics(session, report);
     match session.in_world() {
         Ok(false) => report.pass("Session::in_world(out)", "false"),
         Ok(true) => {
-            report.fail("Session::in_world(out)", "expected false on title screen, got true");
+            report.fail(
+                "Session::in_world(out)",
+                "expected false on title screen, got true",
+            );
             return;
         }
         Err(err) => {
@@ -529,37 +540,52 @@ fn run_title_screen(session: &Session, report: &mut Report) {
         })(),
     );
 
-    // right_click_delay & miss_time
+    // right_click_delay & miss_time (atomic within one game-thread task to avoid tick races)
     report.check(
         "right_click_delay",
         (|| {
-            let orig = session.right_click_delay().map_err(|e| e.to_string())?;
-            session.set_right_click_delay(4).map_err(|e| e.to_string())?;
-            let v = session.right_click_delay().map_err(|e| e.to_string())?;
-            let _ = session.set_right_click_delay(orig);
-            if v != 4 {
-                return Err(format!("expected 4, got {v}"));
-            }
-            expect_invalid("set_right_click_delay(-1)", session.set_right_click_delay(-1))?;
+            let s = session.clone();
+            let orig = session
+                .run_on_game_thread(move || {
+                    let orig = s.right_click_delay().map_err(|e| e.to_string())?;
+                    s.set_right_click_delay(4).map_err(|e| e.to_string())?;
+                    let v = s.right_click_delay().map_err(|e| e.to_string())?;
+                    let _ = s.set_right_click_delay(orig);
+                    if v != 4 {
+                        return Err(format!("expected 4, got {v}"));
+                    }
+                    Ok(orig)
+                })
+                .map_err(|e| e.to_string())??;
+            expect_invalid(
+                "set_right_click_delay(-1)",
+                session.set_right_click_delay(-1),
+            )?;
             Ok(format!("orig={orig}"))
         })(),
     );
     report.check(
-        "miss_time",
+        "miss_time(title)",
         (|| {
-            let orig = session.miss_time().map_err(|e| e.to_string())?;
-            session.set_miss_time(7).map_err(|e| e.to_string())?;
-            let v = session.miss_time().map_err(|e| e.to_string())?;
-            let _ = session.set_miss_time(orig);
-            if v != 7 {
-                return Err(format!("expected 7, got {v}"));
-            }
+            let s = session.clone();
+            let orig = session
+                .run_on_game_thread(move || {
+                    let orig = s.miss_time().map_err(|e| e.to_string())?;
+                    s.set_miss_time(7).map_err(|e| e.to_string())?;
+                    let v = s.miss_time().map_err(|e| e.to_string())?;
+                    let _ = s.set_miss_time(orig);
+                    if v != 7 {
+                        return Err(format!("expected 7, got {v}"));
+                    }
+                    Ok(orig)
+                })
+                .map_err(|e| e.to_string())??;
             expect_invalid("set_miss_time(-1)", session.set_miss_time(-1))?;
             Ok(format!("orig={orig}"))
         })(),
     );
 
-    // Ticks on title screen (20 +- 1 Hz at scale 1, faster at scale 2, silent pre/frame).
+    // Ticks on title screen (warmup >= 500ms, measure >= 2s for 20 +- 1 Hz at scale 1, faster at scale 2, silent pre/frame).
     report.check(
         "ticks_title_screen",
         (|| {
@@ -585,15 +611,25 @@ fn run_title_screen(session: &Session, report: &mut Report) {
                     frame_cb.fetch_add(1, Ordering::SeqCst);
                 })
                 .map_err(|e| e.to_string())?;
-            thread::sleep(Duration::from_millis(1000));
-            let hz1 = count.load(Ordering::SeqCst);
+
+            // Warmup after installing all hooks before opening the cadence measurement window.
+            thread::sleep(Duration::from_millis(500));
+            count.store(0, Ordering::SeqCst);
+
+            let start = Instant::now();
+            thread::sleep(Duration::from_millis(2000));
+            let ticks1 = count.load(Ordering::SeqCst);
+            let elapsed1 = start.elapsed().as_secs_f64();
+            let hz1 = ticks1 as f64 / elapsed1;
             let pre = pre_count.load(Ordering::SeqCst);
             let frm = frame_count.load(Ordering::SeqCst);
             let _ = p_sub.unsubscribe();
             let _ = f_sub.unsubscribe();
-            count.store(0, Ordering::SeqCst);
+
             session.set_tick_scale(2.0).map_err(|e| e.to_string())?;
             let s2 = session.tick_scale().map_err(|e| e.to_string())?;
+            thread::sleep(Duration::from_millis(300));
+            count.store(0, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(500));
             let half_hz2 = count.load(Ordering::SeqCst);
             let _ = session.set_tick_scale(1.0);
@@ -607,19 +643,25 @@ fn run_title_screen(session: &Session, report: &mut Report) {
             }
             expect_invalid("set_tick_scale(0)", session.set_tick_scale(0.0))?;
             expect_invalid("set_tick_scale(NaN)", session.set_tick_scale(f32::NAN))?;
-            if !(19..=21).contains(&hz1) {
-                return Err(format!("expected 20+-1 ticks/s at scale 1, got {hz1}"));
+            if !(19.0..=21.0).contains(&hz1) {
+                return Err(format!(
+                    "expected 20+-1 ticks/s at scale 1, got {hz1:.2}/s ({ticks1} in {elapsed1:.3}s)"
+                ));
             }
             if pre != 0 || frm != 0 {
                 return Err(format!("pre={pre}, frame={frm} fired out of world"));
             }
             if half_hz2 < 15 {
-                return Err(format!("expected ~20 ticks in 0.5s at scale 2, got {half_hz2}"));
+                return Err(format!(
+                    "expected ~20 ticks in 0.5s at scale 2, got {half_hz2}"
+                ));
             }
             if after_unsub != 0 {
                 return Err(format!("{after_unsub} ticks after unsubscribe"));
             }
-            Ok(format!("scale1={hz1}/s, scale2_500ms={half_hz2}"))
+            Ok(format!(
+                "scale1={hz1:.2}/s ({ticks1} ticks), scale2_500ms={half_hz2}"
+            ))
         })(),
     );
 
@@ -631,8 +673,12 @@ fn run_title_screen(session: &Session, report: &mut Report) {
             if keys.len() != 20 {
                 return Err(format!("expected 20 bindings, got {}", keys.len()));
             }
-            let _ = session.physical_key(Key::Attack).map_err(|e| e.to_string())?;
-            session.set_key(Key::Sneak, true).map_err(|e| e.to_string())?;
+            let _ = session
+                .physical_key(Key::Attack)
+                .map_err(|e| e.to_string())?;
+            session
+                .set_key(Key::Sneak, true)
+                .map_err(|e| e.to_string())?;
             let down = session
                 .input()
                 .map_err(|e| e.to_string())?
@@ -669,21 +715,42 @@ fn run_title_screen(session: &Session, report: &mut Report) {
                 .map(|o| o.is_none()),
         ),
         ("turn", session.turn(1.0, 1.0).map(|o| o.is_none())),
-        ("set_velocity", session.set_velocity(v0).map(|o| o.is_none())),
-        ("set_position", session.set_position(v0).map(|o| o.is_none())),
-        ("set_on_ground", session.set_on_ground(true).map(|o| o.is_none())),
-        ("set_sprinting", session.set_sprinting(false).map(|o| o.is_none())),
-        ("set_sneaking", session.set_sneaking(false).map(|o| o.is_none())),
+        (
+            "set_velocity",
+            session.set_velocity(v0).map(|o| o.is_none()),
+        ),
+        (
+            "set_position",
+            session.set_position(v0).map(|o| o.is_none()),
+        ),
+        (
+            "set_on_ground",
+            session.set_on_ground(true).map(|o| o.is_none()),
+        ),
+        (
+            "set_sprinting",
+            session.set_sprinting(false).map(|o| o.is_none()),
+        ),
+        (
+            "set_sneaking",
+            session.set_sneaking(false).map(|o| o.is_none()),
+        ),
         ("respawn", session.respawn().map(|o| o.is_none())),
         ("world", session.world().map(|o| o.is_none())),
         ("entities", session.entities().map(|o| o.is_none())),
         ("hit", session.hit().map(|o| o.is_none())),
         ("block", session.block(pos).map(|o| o.is_none())),
         ("blocks", session.blocks(pos, 1).map(|o| o.is_none())),
-        ("raycast", session.raycast(v0, v0, true, false).map(|o| o.is_none())),
+        (
+            "raycast",
+            session.raycast(v0, v0, true, false).map(|o| o.is_none()),
+        ),
         ("tab", session.tab().map(|o| o.is_none())),
         ("inventory", session.inventory().map(|o| o.is_none())),
-        ("select_hotbar_slot", session.select_hotbar_slot(0).map(|o| o.is_none())),
+        (
+            "select_hotbar_slot",
+            session.select_hotbar_slot(0).map(|o| o.is_none()),
+        ),
         ("menu", session.menu().map(|o| o.is_none())),
         (
             "click_slot",
@@ -691,9 +758,12 @@ fn run_title_screen(session: &Session, report: &mut Report) {
                 .click_slot(0, 0, ClickAction::Pickup)
                 .map(|o| o.is_none()),
         ),
-        ("drop", session.drop(false).map(|o| o.is_none())),
+        ("drop", Session::drop(session, false).map(|o| o.is_none())),
         ("attack", session.attack(1).map(|o| o.is_none())),
-        ("use_item", session.use_item(Hand::Main).map(|o| o.is_none())),
+        (
+            "use_item",
+            session.use_item(Hand::Main).map(|o| o.is_none()),
+        ),
         (
             "use_on",
             session
@@ -709,10 +779,15 @@ fn run_title_screen(session: &Session, report: &mut Report) {
                 .map(|o| o.is_none()),
         ),
         ("release_use", session.release_use().map(|o| o.is_none())),
-        ("interact", session.interact(1, Hand::Main).map(|o| o.is_none())),
+        (
+            "interact",
+            session.interact(1, Hand::Main).map(|o| o.is_none()),
+        ),
         (
             "start_destroy",
-            session.start_destroy(pos, Direction::Up).map(|o| o.is_none()),
+            session
+                .start_destroy(pos, Direction::Up)
+                .map(|o| o.is_none()),
         ),
         (
             "continue_destroy",
@@ -721,12 +796,18 @@ fn run_title_screen(session: &Session, report: &mut Report) {
                 .map(|o| o.is_none()),
         ),
         ("stop_destroy", session.stop_destroy().map(|o| o.is_none())),
-        ("destroy_progress", session.destroy_progress().map(|o| o.is_none())),
+        (
+            "destroy_progress",
+            session.destroy_progress().map(|o| o.is_none()),
+        ),
         ("swing", session.swing(Hand::Main).map(|o| o.is_none())),
         ("camera", session.camera().map(|o| o.is_none())),
         ("effects", session.effects().map(|o| o.is_none())),
         ("attributes", session.attributes().map(|o| o.is_none())),
-        ("item_cooldown", session.item_cooldown().map(|o| o.is_none())),
+        (
+            "item_cooldown",
+            session.item_cooldown().map(|o| o.is_none()),
+        ),
     ];
     let mut oow_failed = Vec::new();
     for (name, res) in oow_checks {
@@ -745,7 +826,10 @@ fn run_title_screen(session: &Session, report: &mut Report) {
         other => oow_failed.push(format!("send_chat: {other:?}")),
     }
     if oow_failed.is_empty() {
-        report.pass("out_of_world(Ok(None))", "all 37 world-scoped ops returned Ok(None)");
+        report.pass(
+            "out_of_world(Ok(None))",
+            "all 37 world-scoped ops returned Ok(None)",
+        );
     } else {
         report.fail("out_of_world(Ok(None))", oow_failed.join("; "));
     }
@@ -753,7 +837,7 @@ fn run_title_screen(session: &Session, report: &mut Report) {
 
 #[cfg_attr(test, allow(dead_code))]
 fn run_in_world(
-    session: &Session,
+    session: &Arc<Session>,
     stale_handle: Option<EntityHandle>,
     enable_chat: bool,
     report: &mut Report,
@@ -776,10 +860,18 @@ fn run_in_world(
             if (0..=20).contains(&p.food) && (0.0..=1.0).contains(&p.attack_strength) {
                 report.pass(
                     "player()",
-                    format!("id={} hp={} food={}", p.entity.entity_id, p.entity.health.unwrap_or(-1.0), p.food),
+                    format!(
+                        "id={} hp={} food={}",
+                        p.entity.entity_id,
+                        p.entity.health.unwrap_or(-1.0),
+                        p.food
+                    ),
                 );
             } else {
-                report.fail("player()", format!("out-of-range food={} atk={}", p.food, p.attack_strength));
+                report.fail(
+                    "player()",
+                    format!("out-of-range food={} atk={}", p.food, p.attack_strength),
+                );
             }
             p
         }
@@ -793,44 +885,59 @@ fn run_in_world(
         }
     };
 
-    // Player mutations + restore
+    // Player mutations + restore (atomic within one game-thread task to avoid tick physics/decay)
     report.check(
         "set_rotation+turn",
         (|| {
-            let orig = snap.entity.rotation;
-            let target = mc_bridge::Rotation {
-                yaw: orig.yaw + 15.0,
-                pitch: 12.5,
-            };
+            let s = session.clone();
             session
-                .set_rotation(target)
-                .map_err(|e| e.to_string())?
-                .ok_or("set_rotation returned None")?;
-            let after = session
-                .player()
-                .map_err(|e| e.to_string())?
-                .ok_or("missing player")?;
-            if (after.entity.rotation.yaw - target.yaw).abs() > 0.01
-                || (after.entity.rotation.pitch - target.pitch).abs() > 0.01
-            {
-                let _ = session.set_rotation(orig);
-                return Err(format!("rotation mismatch: {:?}", after.entity.rotation));
-            }
-            session
-                .turn(10.0, 0.0)
-                .map_err(|e| e.to_string())?
-                .ok_or("turn returned None")?;
-            let after_turn = session
-                .player()
-                .map_err(|e| e.to_string())?
-                .ok_or("missing player after turn")?;
-            let _ = session.set_rotation(orig);
-            if (after_turn.entity.rotation.yaw - target.yaw).abs() <= 0.5 {
-                return Err(format!("turn did not change yaw: {:?}", after_turn.entity.rotation));
-            }
+                .run_on_game_thread(move || {
+                    let orig = s
+                        .player()
+                        .map_err(|e| e.to_string())?
+                        .ok_or("missing player")?
+                        .entity
+                        .rotation;
+                    let target = mc_bridge::Rotation {
+                        yaw: orig.yaw + 15.0,
+                        pitch: 12.5,
+                    };
+                    s.set_rotation(target)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("set_rotation returned None")?;
+                    let after = s
+                        .player()
+                        .map_err(|e| e.to_string())?
+                        .ok_or("missing player")?;
+                    if (after.entity.rotation.yaw - target.yaw).abs() > 0.01
+                        || (after.entity.rotation.pitch - target.pitch).abs() > 0.01
+                    {
+                        let _ = s.set_rotation(orig);
+                        return Err(format!("rotation mismatch: {:?}", after.entity.rotation));
+                    }
+                    s.turn(10.0, 0.0)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("turn returned None")?;
+                    let after_turn = s
+                        .player()
+                        .map_err(|e| e.to_string())?
+                        .ok_or("missing player after turn")?;
+                    let _ = s.set_rotation(orig);
+                    if (after_turn.entity.rotation.yaw - target.yaw).abs() <= 0.5 {
+                        return Err(format!(
+                            "turn did not change yaw: {:?}",
+                            after_turn.entity.rotation
+                        ));
+                    }
+                    Ok::<_, String>(())
+                })
+                .map_err(|e| e.to_string())??;
             expect_invalid(
                 "set_rotation(pitch=95)",
-                session.set_rotation(mc_bridge::Rotation { yaw: 0.0, pitch: 95.0 }),
+                session.set_rotation(mc_bridge::Rotation {
+                    yaw: 0.0,
+                    pitch: 95.0,
+                }),
             )?;
             expect_invalid("turn(NaN)", session.turn(f64::NAN, 0.0))?;
             Ok("verified & restored".into())
@@ -840,43 +947,56 @@ fn run_in_world(
     report.check(
         "set_position+velocity+ground+sprint+sneak",
         (|| {
-            let orig_pos = snap.entity.position;
-            let orig_vel = snap.entity.velocity;
-            let orig_ground = snap.entity.on_ground;
-            let orig_sprint = snap.entity.sprinting;
-            let shifted = Vec3 {
-                x: orig_pos.x,
-                y: orig_pos.y + 0.05,
-                z: orig_pos.z,
-            };
+            let s = session.clone();
             session
-                .set_position(shifted)
-                .map_err(|e| e.to_string())?
-                .ok_or("set_position returned None")?;
-            let p2 = session.player().map_err(|e| e.to_string())?.ok_or("none")?;
-            let _ = session.set_position(orig_pos);
-            if (p2.entity.position.y - shifted.y).abs() > 0.01 {
-                return Err(format!("set_position mismatch: {:?}", p2.entity.position));
-            }
-            session
-                .set_velocity(Vec3 { x: 0.0, y: 0.25, z: 0.0 })
-                .map_err(|e| e.to_string())?
-                .ok_or("set_velocity returned None")?;
-            let p_vel = session.player().map_err(|e| e.to_string())?.ok_or("none")?;
-            let _ = session.set_velocity(orig_vel);
-            if p_vel.entity.velocity.y <= 0.1 {
-                return Err(format!("set_velocity mismatch: {:?}", p_vel.entity.velocity));
-            }
-            session
-                .set_on_ground(!orig_ground)
-                .map_err(|e| e.to_string())?
-                .ok_or("set_on_ground returned None")?;
-            let _ = session.set_on_ground(orig_ground);
-            session
-                .set_sprinting(!orig_sprint)
-                .map_err(|e| e.to_string())?
-                .ok_or("set_sprinting returned None")?;
-            let _ = session.set_sprinting(orig_sprint);
+                .run_on_game_thread(move || {
+                    let cur = s
+                        .player()
+                        .map_err(|e| e.to_string())?
+                        .ok_or("missing player")?;
+                    let orig_pos = cur.entity.position;
+                    let orig_vel = cur.entity.velocity;
+                    let orig_ground = cur.entity.on_ground;
+                    let orig_sprint = cur.entity.sprinting;
+                    let shifted = Vec3 {
+                        x: orig_pos.x,
+                        y: orig_pos.y + 0.05,
+                        z: orig_pos.z,
+                    };
+                    s.set_position(shifted)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("set_position returned None")?;
+                    let p2 = s.player().map_err(|e| e.to_string())?.ok_or("none")?;
+                    let _ = s.set_position(orig_pos);
+                    if (p2.entity.position.y - shifted.y).abs() > 0.01 {
+                        return Err(format!("set_position mismatch: {:?}", p2.entity.position));
+                    }
+                    s.set_velocity(Vec3 {
+                        x: 0.0,
+                        y: 0.25,
+                        z: 0.0,
+                    })
+                    .map_err(|e| e.to_string())?
+                    .ok_or("set_velocity returned None")?;
+                    let p_vel = s.player().map_err(|e| e.to_string())?.ok_or("none")?;
+                    let _ = s.set_velocity(orig_vel);
+                    if p_vel.entity.velocity.y <= 0.1 {
+                        return Err(format!(
+                            "set_velocity mismatch: {:?}",
+                            p_vel.entity.velocity
+                        ));
+                    }
+                    s.set_on_ground(!orig_ground)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("set_on_ground returned None")?;
+                    let _ = s.set_on_ground(orig_ground);
+                    s.set_sprinting(!orig_sprint)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("set_sprinting returned None")?;
+                    let _ = s.set_sprinting(orig_sprint);
+                    Ok::<_, String>(())
+                })
+                .map_err(|e| e.to_string())??;
             session
                 .set_sneaking(true)
                 .map_err(|e| e.to_string())?
@@ -889,13 +1009,41 @@ fn run_in_world(
             }
             expect_invalid(
                 "set_position(NaN)",
-                session.set_position(Vec3 { x: f64::NAN, y: 0.0, z: 0.0 }),
+                session.set_position(Vec3 {
+                    x: f64::NAN,
+                    y: 0.0,
+                    z: 0.0,
+                }),
             )?;
             expect_invalid(
                 "set_velocity(Inf)",
-                session.set_velocity(Vec3 { x: 0.0, y: f64::INFINITY, z: 0.0 }),
+                session.set_velocity(Vec3 {
+                    x: 0.0,
+                    y: f64::INFINITY,
+                    z: 0.0,
+                }),
             )?;
             Ok("position, velocity, ground, sprint, sneak verified".into())
+        })(),
+    );
+
+    report.check(
+        "miss_time(in_world)",
+        (|| {
+            let s = session.clone();
+            let orig = session
+                .run_on_game_thread(move || {
+                    let orig = s.miss_time().map_err(|e| e.to_string())?;
+                    s.set_miss_time(7).map_err(|e| e.to_string())?;
+                    let v = s.miss_time().map_err(|e| e.to_string())?;
+                    let _ = s.set_miss_time(orig);
+                    if v != 7 {
+                        return Err(format!("expected 7, got {v}"));
+                    }
+                    Ok(orig)
+                })
+                .map_err(|e| e.to_string())??;
+            Ok(format!("orig={orig}"))
         })(),
     );
 
@@ -918,8 +1066,14 @@ fn run_in_world(
     report.check(
         "world+entities+entity+hit+block+blocks+raycast+tab",
         (|| {
-            let w = session.world().map_err(|e| e.to_string())?.ok_or("no world")?;
-            let ents = session.entities().map_err(|e| e.to_string())?.ok_or("no ents")?;
+            let w = session
+                .world()
+                .map_err(|e| e.to_string())?
+                .ok_or("no world")?;
+            let ents = session
+                .entities()
+                .map_err(|e| e.to_string())?
+                .ok_or("no ents")?;
             if !ents.iter().any(|e| e.entity_id == snap.entity.entity_id) {
                 return Err("local player missing from entities()".into());
             }
@@ -936,14 +1090,23 @@ fn run_in_world(
             {
                 return Err("stale generation handle resolved".into());
             }
-            let _ = session.hit().map_err(|e| e.to_string())?.ok_or("hit none")?;
+            let _ = session
+                .hit()
+                .map_err(|e| e.to_string())?
+                .ok_or("hit none")?;
             let feet = mc_bridge::BlockPos {
                 x: snap.entity.position.x.floor() as i32,
                 y: snap.entity.position.y.floor() as i32 - 1,
                 z: snap.entity.position.z.floor() as i32,
             };
-            let _ = session.block(feet).map_err(|e| e.to_string())?.ok_or("block none")?;
-            let cube = session.blocks(feet, 1).map_err(|e| e.to_string())?.ok_or("blocks none")?;
+            let _ = session
+                .block(feet)
+                .map_err(|e| e.to_string())?
+                .ok_or("block none")?;
+            let cube = session
+                .blocks(feet, 1)
+                .map_err(|e| e.to_string())?
+                .ok_or("blocks none")?;
             if cube.len() != 27 {
                 return Err(format!("expected 27 blocks, got {}", cube.len()));
             }
@@ -965,14 +1128,26 @@ fn run_in_world(
             expect_invalid(
                 "raycast(NaN)",
                 session.raycast(
-                    Vec3 { x: f64::NAN, y: 0.0, z: 0.0 },
+                    Vec3 {
+                        x: f64::NAN,
+                        y: 0.0,
+                        z: 0.0,
+                    },
                     down,
                     true,
                     false,
                 ),
             )?;
-            let tab = session.tab().map_err(|e| e.to_string())?.ok_or("tab none")?;
-            Ok(format!("dim={} ents={} tab={}", w.dimension, ents.len(), tab.len()))
+            let tab = session
+                .tab()
+                .map_err(|e| e.to_string())?
+                .ok_or("tab none")?;
+            Ok(format!(
+                "dim={} ents={} tab={}",
+                w.dimension,
+                ents.len(),
+                tab.len()
+            ))
         })(),
     );
 
@@ -980,17 +1155,28 @@ fn run_in_world(
     report.check(
         "inventory+hotbar+menu+click_slot+screen+drop",
         (|| {
-            let inv = session.inventory().map_err(|e| e.to_string())?.ok_or("inv none")?;
+            let inv = session
+                .inventory()
+                .map_err(|e| e.to_string())?
+                .ok_or("inv none")?;
             let orig_slot = inv.selected_hotbar_slot;
             let next_slot = (orig_slot + 1) % 9;
-            session.select_hotbar_slot(next_slot).map_err(|e| e.to_string())?;
-            let inv2 = session.inventory().map_err(|e| e.to_string())?.ok_or("inv2 none")?;
+            session
+                .select_hotbar_slot(next_slot)
+                .map_err(|e| e.to_string())?;
+            let inv2 = session
+                .inventory()
+                .map_err(|e| e.to_string())?
+                .ok_or("inv2 none")?;
             let _ = session.select_hotbar_slot(orig_slot);
             if inv2.selected_hotbar_slot != next_slot {
                 return Err(format!("slot did not change to {next_slot}"));
             }
             expect_invalid("select_hotbar_slot(9)", session.select_hotbar_slot(9))?;
-            let menu = session.menu().map_err(|e| e.to_string())?.ok_or("menu none")?;
+            let menu = session
+                .menu()
+                .map_err(|e| e.to_string())?
+                .ok_or("menu none")?;
             expect_invalid(
                 "click_slot(-1)",
                 session.click_slot(-1, 0, ClickAction::Pickup),
@@ -1007,11 +1193,13 @@ fn run_in_world(
             let scr = session.screen().map_err(|e| e.to_string())?;
             // Select an empty hotbar slot if present before testing drop(false).
             if let Some(empty_idx) = (0..9).find(|&i| inv.main[i].is_none()) {
-                session.select_hotbar_slot(empty_idx as u8).map_err(|e| e.to_string())?;
-                session.drop(false).map_err(|e| e.to_string())?;
+                session
+                    .select_hotbar_slot(empty_idx as u8)
+                    .map_err(|e| e.to_string())?;
+                Session::drop(session, false).map_err(|e| e.to_string())?;
                 let _ = session.select_hotbar_slot(orig_slot);
             } else {
-                session.drop(false).map_err(|e| e.to_string())?;
+                Session::drop(session, false).map_err(|e| e.to_string())?;
             }
             Ok(format!("slots={} screen={scr:?}", menu.slots.len()))
         })(),
@@ -1027,8 +1215,12 @@ fn run_in_world(
                 y: snap.entity.position.y.floor() as i32 - 1,
                 z: snap.entity.position.z.floor() as i32,
             };
-            session.start_destroy(feet, Direction::Up).map_err(|e| e.to_string())?;
-            session.continue_destroy(feet, Direction::Up).map_err(|e| e.to_string())?;
+            session
+                .start_destroy(feet, Direction::Up)
+                .map_err(|e| e.to_string())?;
+            session
+                .continue_destroy(feet, Direction::Up)
+                .map_err(|e| e.to_string())?;
             let prog = session
                 .destroy_progress()
                 .map_err(|e| e.to_string())?
@@ -1092,12 +1284,21 @@ fn run_in_world(
     report.check(
         "client_state(camera+effects+attributes+cooldown+tick_scale)",
         (|| {
-            let cam = session.camera().map_err(|e| e.to_string())?.ok_or("camera none")?;
+            let cam = session
+                .camera()
+                .map_err(|e| e.to_string())?
+                .ok_or("camera none")?;
             if !cam.fov_degrees.is_finite() {
                 return Err("non-finite camera fov".into());
             }
-            let effs = session.effects().map_err(|e| e.to_string())?.ok_or("effects none")?;
-            let attrs = session.attributes().map_err(|e| e.to_string())?.ok_or("attrs none")?;
+            let effs = session
+                .effects()
+                .map_err(|e| e.to_string())?
+                .ok_or("effects none")?;
+            let attrs = session
+                .attributes()
+                .map_err(|e| e.to_string())?
+                .ok_or("attrs none")?;
             if let Some(speed) = attrs.iter().find(|a| a.id == "minecraft:movement_speed") {
                 session
                     .set_attribute("minecraft:movement_speed", speed.base + 0.01)
@@ -1119,11 +1320,19 @@ fn run_in_world(
                 "set_attribute(NaN)",
                 session.set_attribute("minecraft:movement_speed", f64::NAN),
             )?;
-            let cd = session.item_cooldown().map_err(|e| e.to_string())?.ok_or("cd none")?;
+            let cd = session
+                .item_cooldown()
+                .map_err(|e| e.to_string())?
+                .ok_or("cd none")?;
             if !(0.0..=1.0).contains(&cd) {
                 return Err(format!("cooldown out of [0,1]: {cd}"));
             }
-            Ok(format!("fov={} effects={} attrs={}", cam.fov_degrees, effs.len(), attrs.len()))
+            Ok(format!(
+                "fov={} effects={} attrs={}",
+                cam.fov_degrees,
+                effs.len(),
+                attrs.len()
+            ))
         })(),
     );
 
@@ -1178,22 +1387,32 @@ fn run_in_world(
                 })
                 .map_err(|e| e.to_string())?;
 
+            // Warmup after installing all hooks before measuring cadence and frame/packet order.
+            thread::sleep(Duration::from_millis(500));
+            trace.lock().unwrap().clear();
+            frames.lock().unwrap().clear();
+
             // Nudge rotation slightly so LocalPlayer.sendPosition sends a MovePlayer packet.
             let orig_rot = snap.entity.rotation;
             let _ = session.set_rotation(mc_bridge::Rotation {
                 yaw: orig_rot.yaw + 0.5,
                 pitch: orig_rot.pitch,
             });
-            thread::sleep(Duration::from_millis(1000));
+            tick_count.store(0, Ordering::SeqCst);
+            let start = Instant::now();
+            thread::sleep(Duration::from_millis(2000));
+            let ticks1 = tick_count.load(Ordering::SeqCst);
+            let elapsed1 = start.elapsed().as_secs_f64();
+            let hz1 = ticks1 as f64 / elapsed1;
             let _ = session.set_rotation(orig_rot);
 
-            let hz1 = tick_count.load(Ordering::SeqCst);
             let snapshot_trace = trace.lock().unwrap().clone();
             let snapshot_frames = frames.lock().unwrap().clone();
 
             // Verify set_tick_scale(2.0) roughly doubles tick rate, then restore.
-            tick_count.store(0, Ordering::SeqCst);
             session.set_tick_scale(2.0).map_err(|e| e.to_string())?;
+            thread::sleep(Duration::from_millis(300));
+            tick_count.store(0, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(500));
             let half_hz2 = tick_count.load(Ordering::SeqCst);
             let _ = session.set_tick_scale(1.0);
@@ -1216,28 +1435,44 @@ fn run_in_world(
             let _ = t_sub.unsubscribe();
             let _ = f_sub.unsubscribe();
 
-            if !(19..=21).contains(&hz1) {
-                return Err(format!("expected 20+-1 ticks/s at scale 1, got {hz1}"));
+            if !(19.0..=21.0).contains(&hz1) {
+                return Err(format!(
+                    "expected 20+-1 ticks/s at scale 1, got {hz1:.2}/s ({ticks1} in {elapsed1:.3}s)"
+                ));
             }
             if half_hz2 < 15 {
-                return Err(format!("expected ~20 ticks in 0.5s at scale 2, got {half_hz2}"));
+                return Err(format!(
+                    "expected ~20 ticks in 0.5s at scale 2, got {half_hz2}"
+                ));
             }
-            if snapshot_frames.is_empty() || !snapshot_frames.iter().all(|p| (0.0..1.0).contains(p)) {
-                return Err(format!("invalid or empty frames: len={}", snapshot_frames.len()));
+            if snapshot_frames.is_empty() {
+                return Err("empty frames".into());
+            }
+            if let Some(bad) = snapshot_frames.iter().find(|&&p| !(0.0..1.0).contains(&p)) {
+                return Err(format!(
+                    "invalid frame partial_tick={bad} (len={})",
+                    snapshot_frames.len()
+                ));
             }
             let ordered = snapshot_trace.iter().enumerate().any(|(p, &ev)| {
                 if ev != "pre" {
                     return false;
                 }
-                let Some(tick_rel) = snapshot_trace[p + 1..].iter().position(|&e| e == "tick") else {
+                let Some(tick_rel) = snapshot_trace[p + 1..].iter().position(|&e| e == "tick")
+                else {
                     return false;
                 };
                 snapshot_trace[p + 1..p + 1 + tick_rel].contains(&"move_player")
             });
             if !ordered {
-                return Err(format!("missing/out-of-order pre -> move_player -> tick: {snapshot_trace:?}"));
+                return Err(format!(
+                    "missing/out-of-order pre -> move_player -> tick: {snapshot_trace:?}"
+                ));
             }
-            Ok(format!("scale1={hz1}/s scale2_500ms={half_hz2} frames={}", snapshot_frames.len()))
+            Ok(format!(
+                "scale1={hz1:.2}/s ({ticks1} ticks) scale2_500ms={half_hz2} frames={}",
+                snapshot_frames.len()
+            ))
         })(),
     );
 
@@ -1322,7 +1557,10 @@ fn run_disconnect(state: &mut AgentState, report: &mut Report) {
                     } else if !matches!(post_user, Err(BridgeError::Disconnected))
                         || session.state() != SessionState::Disconnected
                     {
-                        report.fail("Session::disconnect", "session remained usable after disconnect");
+                        report.fail(
+                            "Session::disconnect",
+                            "session remained usable after disconnect",
+                        );
                     } else {
                         report.pass(
                             "Session::disconnect",
@@ -1350,10 +1588,9 @@ fn expect_invalid<T: std::fmt::Debug>(
 
 fn parse_command(raw: &str) -> std::result::Result<Command, String> {
     let raw = raw.trim_start_matches('\u{feff}');
-    let id = json_field(raw, "id")
-        .ok_or_else(|| "missing required field \"id\"".to_owned())?;
-    let stage_str = json_field(raw, "stage")
-        .ok_or_else(|| "missing required field \"stage\"".to_owned())?;
+    let id = json_field(raw, "id").ok_or_else(|| "missing required field \"id\"".to_owned())?;
+    let stage_str =
+        json_field(raw, "stage").ok_or_else(|| "missing required field \"stage\"".to_owned())?;
     let stage = match stage_str.as_str() {
         "connect" => Stage::Connect,
         "title_screen" => Stage::TitleScreen,

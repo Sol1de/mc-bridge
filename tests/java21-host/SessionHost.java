@@ -4,6 +4,8 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -395,34 +397,38 @@ public final class SessionHost {
         }
     }
 
-    private static FixtureClassLoader customLoader(
-            ClassLoader parent,
-            String versionJson,
-            Map<String, byte[]> customClasses,
-            String... minimalInternalNames) {
-        Map<String, byte[]> classes = new HashMap<>();
-        for (String internal : minimalInternalNames) {
-            classes.put(internal.replace('/', '.'), minimalClassBytes(internal));
-        }
-        for (Map.Entry<String, byte[]> e : customClasses.entrySet()) {
-            classes.put(e.getKey().replace('/', '.'), e.getValue());
-        }
-        Map<String, byte[]> resources = new HashMap<>();
-        if (versionJson != null) {
-            resources.put("version.json", versionJson.getBytes(StandardCharsets.UTF_8));
-        }
-        return new FixtureClassLoader(parent, classes, resources);
-    }
-
     /** Isolated classloader hosting synthetic classes and resources without touching AppClassLoader. */
     private static final class FixtureClassLoader extends ClassLoader {
         private final Map<String, byte[]> classes;
         private final Map<String, byte[]> resources;
+        private final boolean childFirst;
 
-        FixtureClassLoader(ClassLoader parent, Map<String, byte[]> classes, Map<String, byte[]> resources) {
+        FixtureClassLoader(
+                ClassLoader parent,
+                Map<String, byte[]> classes,
+                Map<String, byte[]> resources,
+                boolean childFirst) {
             super(parent);
             this.classes = classes;
             this.resources = resources;
+            this.childFirst = childFirst;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (childFirst && classes.containsKey(name)) {
+                synchronized (getClassLoadingLock(name)) {
+                    Class<?> loaded = findLoadedClass(name);
+                    if (loaded == null) {
+                        loaded = findClass(name);
+                    }
+                    if (resolve) {
+                        resolveClass(loaded);
+                    }
+                    return loaded;
+                }
+            }
+            return super.loadClass(name, resolve);
         }
 
         @Override
@@ -444,7 +450,34 @@ public final class SessionHost {
         }
     }
 
+    private static FixtureClassLoader customLoader(
+            ClassLoader parent,
+            String versionJson,
+            Map<String, byte[]> customClasses,
+            String... minimalInternalNames) {
+        Map<String, byte[]> classes = new HashMap<>();
+        for (String internal : minimalInternalNames) {
+            classes.put(internal.replace('/', '.'), minimalClassBytes(internal));
+        }
+        for (Map.Entry<String, byte[]> e : customClasses.entrySet()) {
+            classes.put(e.getKey().replace('/', '.'), e.getValue());
+        }
+        Map<String, byte[]> resources = new HashMap<>();
+        if (versionJson != null) {
+            resources.put("version.json", versionJson.getBytes(StandardCharsets.UTF_8));
+        }
+        return new FixtureClassLoader(parent, classes, resources, false);
+    }
+
     private static FixtureClassLoader loaderWith(ClassLoader parent, String versionJson, String... internalClassNames) {
+        return loaderWith(parent, versionJson, false, internalClassNames);
+    }
+
+    private static FixtureClassLoader loaderWith(
+            ClassLoader parent,
+            String versionJson,
+            boolean childFirst,
+            String... internalClassNames) {
         Map<String, byte[]> classes = new HashMap<>();
         for (String internal : internalClassNames) {
             classes.put(internal.replace('/', '.'), minimalClassBytes(internal));
@@ -453,7 +486,15 @@ public final class SessionHost {
         if (versionJson != null) {
             resources.put("version.json", versionJson.getBytes(StandardCharsets.UTF_8));
         }
-        return new FixtureClassLoader(parent, classes, resources);
+        return new FixtureClassLoader(parent, classes, resources, childFirst);
+    }
+
+    private static Class<?> preload(ClassLoader loader, String internalName) {
+        try {
+            return Class.forName(internalName.replace('/', '.'), false, loader);
+        } catch (ClassNotFoundException e) {
+            throw new AssertionError("Failed to preload " + internalName, e);
+        }
     }
 
     private static String versionJson(String id) {
@@ -555,12 +596,14 @@ public final class SessionHost {
         // 1. All 10 supported matrix configurations (plus 1.21.0 alias and delegating child CL).
         // 1.21 Standard Vanilla (isolated CL + child delegating CL to prove no false ambiguity)
         ClassLoader std121Vanilla = loaderWith(app, versionJson("1.21"), "fgo", "fhb");
+        preload(std121Vanilla, "fgo");
         ClassLoader std121Child = loaderWith(std121Vanilla, null);
         assertSupported("1.21 standard none", new ClassLoader[]{std121Vanilla, std121Child},
                 "1.21", "standard", "none", "fhb");
 
         // 1.21.0 alias -> canonical 1.21
         ClassLoader std1210Alias = loaderWith(app, versionJson("1.21.0"), "fgo", "fhb");
+        preload(std1210Alias, "fgo");
         assertSupported("1.21.0 alias standard none", new ClassLoader[]{std1210Alias},
                 "1.21", "standard", "none", "fhb");
 
@@ -568,6 +611,7 @@ public final class SessionHost {
         ClassLoader fab121Boot = loaderWith(app, null, "net/fabricmc/loader/api/FabricLoader");
         ClassLoader fab121Game = loaderWith(fab121Boot, versionJson("1.21"),
                 "net/minecraft/class_310", "net/minecraft/class_320");
+        preload(fab121Game, "net/minecraft/class_310");
         assertSupported("1.21 standard fabric", new ClassLoader[]{fab121Game},
                 "1.21", "standard", "fabric", "net/minecraft/class_320");
 
@@ -575,13 +619,54 @@ public final class SessionHost {
         ClassLoader forge121Boot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
         ClassLoader forge121Game = loaderWith(forge121Boot, versionJson("1.21"),
                 "net/minecraft/client/Minecraft", "net/minecraft/client/User");
+        preload(forge121Game, "net/minecraft/client/Minecraft");
         assertSupported("1.21 standard forge", new ClassLoader[]{forge121Game},
                 "1.21", "standard", "forge", "net/minecraft/client/User");
+
+        // 1.21 Standard Forge regression (MB-30): Minecraft class also visible on system classloader
+        // must NOT be loaded by Bridge::connect into AppClassLoader.
+        Path outputRoot = Path.of(args[1]);
+        Path shadowClass = outputRoot.resolve("net/minecraft/client/Minecraft.class");
+        Files.createDirectories(shadowClass.getParent());
+        try {
+            Files.write(shadowClass, minimalClassBytes("net/minecraft/client/Minecraft"));
+            if (app.getResource("net/minecraft/client/Minecraft.class") == null) {
+                throw new AssertionError("Shadow Minecraft class must be visible on system classloader");
+            }
+            ClassLoader forgeShadowBoot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
+            ClassLoader forgeShadowGame = loaderWith(forgeShadowBoot, versionJson("1.21"), true,
+                    "net/minecraft/client/Minecraft", "net/minecraft/client/User");
+            Class<?> preloadedClient = preload(forgeShadowGame, "net/minecraft/client/Minecraft");
+            if (preloadedClient.getClassLoader() != forgeShadowGame) {
+                throw new AssertionError("Expected child-first preload on forgeShadowGame");
+            }
+            assertSupported("1.21 standard forge with client visible on system CL",
+                    new ClassLoader[]{forgeShadowGame},
+                    "1.21", "standard", "forge", "net/minecraft/client/User");
+        } finally {
+            Files.deleteIfExists(shadowClass);
+            for (Path dir = shadowClass.getParent();
+                 dir != null && !dir.equals(outputRoot);
+                 dir = dir.getParent()) {
+                try {
+                    Files.deleteIfExists(dir);
+                } catch (IOException ignored) {
+                    break;
+                }
+            }
+        }
+        try {
+            Class.forName("net.minecraft.client.Minecraft", false, app);
+            throw new AssertionError("Bridge::connect unexpectedly loaded Minecraft on system classloader");
+        } catch (ClassNotFoundException expected) {
+            // Expected: system classloader never loaded Minecraft.
+        }
 
         // 1.21 Lunar (no loader): Genesis on parent CL, game classes on GenesisClassLoader child
         ClassLoader lunar121Boot = loaderWith(app, null, "com/moonsworth/lunar/genesis/Genesis");
         ClassLoader lunar121Game = loaderWith(lunar121Boot, versionJson("1.21"),
                 "net/minecraft/client/Minecraft", "net/minecraft/client/User");
+        preload(lunar121Game, "net/minecraft/client/Minecraft");
         assertSupported("1.21 lunar none", new ClassLoader[]{lunar121Game},
                 "1.21", "lunar", "none", "net/minecraft/client/User");
 
@@ -589,11 +674,13 @@ public final class SessionHost {
         ClassLoader lunarFab121Boot = loaderWith(app, null, "com/moonsworth/lunar/genesis/Genesis");
         ClassLoader lunarFab121Game = loaderWith(lunarFab121Boot, versionJson("1.21"),
                 "net/fabricmc/loader/api/FabricLoader", "net/minecraft/class_310", "net/minecraft/class_320");
+        preload(lunarFab121Game, "net/minecraft/class_310");
         assertSupported("1.21 lunar fabric", new ClassLoader[]{lunarFab121Game},
                 "1.21", "lunar", "fabric", "net/minecraft/class_320");
 
         // 1.21.11 Standard Vanilla
         ClassLoader std12111Vanilla = loaderWith(app, versionJson("1.21.11"), "gfj", "gfu");
+        preload(std12111Vanilla, "gfj");
         assertSupported("1.21.11 standard none", new ClassLoader[]{std12111Vanilla},
                 "1.21.11", "standard", "none", "gfu");
 
@@ -601,6 +688,7 @@ public final class SessionHost {
         ClassLoader fab12111Boot = loaderWith(app, null, "net/fabricmc/loader/api/FabricLoader");
         ClassLoader fab12111Game = loaderWith(fab12111Boot, versionJson("1.21.11"),
                 "net/minecraft/class_310", "net/minecraft/class_320");
+        preload(fab12111Game, "net/minecraft/class_310");
         assertSupported("1.21.11 standard fabric", new ClassLoader[]{fab12111Game},
                 "1.21.11", "standard", "fabric", "net/minecraft/class_320");
 
@@ -608,6 +696,7 @@ public final class SessionHost {
         ClassLoader forge12111Boot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
         ClassLoader forge12111Game = loaderWith(forge12111Boot, versionJson("1.21.11"),
                 "net/minecraft/client/Minecraft", "net/minecraft/client/User");
+        preload(forge12111Game, "net/minecraft/client/Minecraft");
         assertSupported("1.21.11 standard forge", new ClassLoader[]{forge12111Game},
                 "1.21.11", "standard", "forge", "net/minecraft/client/User");
 
@@ -615,6 +704,7 @@ public final class SessionHost {
         ClassLoader lunar12111Boot = loaderWith(app, null, "com/moonsworth/lunar/ichor/api/IchorAPI");
         ClassLoader lunar12111Game = loaderWith(lunar12111Boot, versionJson("1.21.11"),
                 "net/minecraft/client/Minecraft", "net/minecraft/client/User");
+        preload(lunar12111Game, "net/minecraft/client/Minecraft");
         assertSupported("1.21.11 lunar none", new ClassLoader[]{lunar12111Game},
                 "1.21.11", "lunar", "none", "net/minecraft/client/User");
 
@@ -622,6 +712,7 @@ public final class SessionHost {
         ClassLoader lunarFab12111Boot = loaderWith(app, null, "com/moonsworth/lunar/genesis/Genesis");
         ClassLoader lunarFab12111Game = loaderWith(lunarFab12111Boot, versionJson("1.21.11"),
                 "net/fabricmc/loader/api/FabricLoader", "net/minecraft/class_310", "net/minecraft/class_320");
+        preload(lunarFab12111Game, "net/minecraft/class_310");
         assertSupported("1.21.11 lunar fabric", new ClassLoader[]{lunarFab12111Game},
                 "1.21.11", "lunar", "fabric", "net/minecraft/class_320");
 
@@ -688,24 +779,26 @@ public final class SessionHost {
                 true, "1.21", "standard", "none", "minecraft.client", "fgo");
 
         // Ambiguous game classloader: two isolated loaders each defining distinct fgo classes
+        ClassLoader ambigA = loaderWith(app, versionJson("1.21"), "fgo");
+        ClassLoader ambigB = loaderWith(app, versionJson("1.21"), "fgo");
+        preload(ambigA, "fgo");
+        preload(ambigB, "fgo");
         assertUnsupported("ambiguous game classloader",
-                new ClassLoader[]{
-                        loaderWith(app, versionJson("1.21"), "fgo"),
-                        loaderWith(app, versionJson("1.21"), "fgo")
-                },
+                new ClassLoader[]{ambigA, ambigB},
                 true, "1.21", "standard", "none", "ambiguous game classloader", "fgo");
 
         // Unrelated loaders: version.json on one loader, minecraft.client on a separate loader
+        ClassLoader splitA = loaderWith(app, versionJson("1.21"));
+        ClassLoader splitB = loaderWith(app, null, "fgo");
+        preload(splitB, "fgo");
         assertUnsupported("split version.json and client class",
-                new ClassLoader[]{
-                        loaderWith(app, versionJson("1.21")),
-                        loaderWith(app, null, "fgo")
-                },
+                new ClassLoader[]{splitA, splitB},
                 true, "1.21", "standard", "none", "version.json", "fgo");
 
         // 3. Existing MB-2 session lifecycle, exception, busy disconnect, and cleanup checks
         // inside a valid fixture environment.
         ClassLoader lifecycleLoader = loaderWith(app, versionJson("1.21"), "fgo");
+        preload(lifecycleLoader, "fgo");
         withActiveLoaders(new ClassLoader[]{lifecycleLoader}, () -> {
             if (!checkSessionLifecycle()) {
                 throw new AssertionError("Session lifecycle check failed");
@@ -809,6 +902,7 @@ public final class SessionHost {
 
         ClassLoader forge121Boot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
         ClassLoader forge121Members = customLoader(forge121Boot, versionJson("1.21"), classes121);
+        preload(forge121Members, "net/minecraft/client/Minecraft");
         withActiveLoaders(new ClassLoader[]{forge121Members}, () -> {
             if (!checkMemberResolution121()) {
                 throw new AssertionError("1.21 member resolution & conversion check failed");
@@ -848,6 +942,7 @@ public final class SessionHost {
 
         ClassLoader forge12111Boot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
         ClassLoader forge12111Members = customLoader(forge12111Boot, versionJson("1.21.11"), classes12111);
+        preload(forge12111Members, "net/minecraft/client/Minecraft");
         withActiveLoaders(new ClassLoader[]{forge12111Members}, () -> {
             if (!checkMemberResolution12111()) {
                 throw new AssertionError("1.21.11 member resolution & conversion check failed");
@@ -868,6 +963,7 @@ public final class SessionHost {
 
         ClassLoader mismatchBoot = loaderWith(app, null, "net/minecraftforge/fml/loading/FMLLoader");
         ClassLoader mismatchLoader = customLoader(mismatchBoot, versionJson("1.21"), mismatchClasses);
+        preload(mismatchLoader, "net/minecraft/client/Minecraft");
         withActiveLoaders(new ClassLoader[]{mismatchLoader}, () -> {
             if (!checkSignatureMismatchAndAbsent()) {
                 throw new AssertionError("Signature mismatch and absent symbol check failed");
@@ -884,6 +980,7 @@ public final class SessionHost {
                         .returnInt(PUB, "getId", "()I", 101)
                         .build());
         ClassLoader loaderA = customLoader(switchBoot, versionJson("1.21"), classesA);
+        preload(loaderA, "net/minecraft/client/Minecraft");
 
         Map<String, byte[]> classesB = new HashMap<>();
         classesB.put("net/minecraft/client/Minecraft",
@@ -893,6 +990,7 @@ public final class SessionHost {
                         .returnInt(PUB, "getId", "()I", 202)
                         .build());
         ClassLoader loaderB = customLoader(switchBoot, versionJson("1.21"), classesB);
+        preload(loaderB, "net/minecraft/client/Minecraft");
 
         // Session 1 on loaderA -> disconnect -> Session 2 on loaderB.
         withActiveLoaders(new ClassLoader[]{loaderA}, () -> {

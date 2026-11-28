@@ -3,7 +3,10 @@ use crate::{
     environment::{jstr, load_class, map_local_jni_error, msig},
     mapped::Mapped,
     members::MemberCache,
-    packets::{PacketDecision, PacketEvent, PacketKind, SessionPackets, native_intercept, release_unsubscribed_packets},
+    packets::{
+        PacketDecision, PacketEvent, PacketKind, SessionPackets, native_intercept,
+        release_unsubscribed_packets,
+    },
     session::{Backend, LifecycleControl, map_jvm_error},
 };
 use jvm_link::{
@@ -36,10 +39,11 @@ const TRANSFORM_SPEC: &CStr = c"jdk/internal/org/objectweb/asm/commons/BridgeTra
 const MAX_SUBSCRIPTION_ERRORS: usize = 16;
 const DISABLE_TIMEOUT_MS: i64 = 5000;
 
+type ActiveSubsMap = HashMap<(i64, u16), Vec<Arc<SubEntry>>>;
+
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static REGISTRY: LazyLock<Mutex<ClassRegistry>> = LazyLock::new(Mutex::default);
-static ACTIVE_SUBS: LazyLock<Mutex<HashMap<(i64, u16), Vec<Arc<SubEntry>>>>> =
-    LazyLock::new(Mutex::default);
+static ACTIVE_SUBS: LazyLock<Mutex<ActiveSubsMap>> = LazyLock::new(Mutex::default);
 
 /// Tick notification emitted at the normal end of `Minecraft.tick()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +51,8 @@ pub struct GameTick {
     pub index: u64,
 }
 
-/// Frame notification emitted at the normal return of `GameRenderer.pick(float)`.
+/// Frame notification emitted at the normal return of `GameRenderer.pick(float)` during rendering
+/// (`pick(1.0F)` calls originating from `Minecraft.tick()` are ignored).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     pub partial_tick: f32,
@@ -80,9 +85,7 @@ impl Subscription {
             self.entry.mark_restored();
             return Ok(());
         };
-        backend.with_env(|env| {
-            Ok(registry.remove_subscription(&backend, env, &self.entry))
-        })??;
+        backend.with_env(|env| Ok(registry.remove_subscription(&backend, env, &self.entry)))??;
         self.entry.mark_restored();
         Ok(())
     }
@@ -186,6 +189,7 @@ impl InterceptKind {
 pub(crate) enum HookTarget {
     Observe(ObserveKind),
     Intercept(InterceptKind),
+    FrameTickGuard,
 }
 
 impl HookTarget {
@@ -193,6 +197,7 @@ impl HookTarget {
         match self {
             Self::Observe(k) => k.symbol(),
             Self::Intercept(k) => k.symbol(),
+            Self::FrameTickGuard => "minecraft.client.tick",
         }
     }
 
@@ -200,6 +205,7 @@ impl HookTarget {
         match self {
             Self::Observe(k) => HookKey::Observe(k),
             Self::Intercept(k) => HookKey::Intercept(k),
+            Self::FrameTickGuard => HookKey::FrameTickGuard,
         }
     }
 
@@ -207,13 +213,15 @@ impl HookTarget {
         match self {
             Self::Observe(k) => (k as u8).to_string(),
             Self::Intercept(k) => (k as u8).to_string(),
+            Self::FrameTickGuard => String::new(),
         }
     }
 
-    fn active_key(self) -> u16 {
+    fn active_key(self) -> Option<u16> {
         match self {
-            Self::Observe(k) => k as u16,
-            Self::Intercept(k) => 0x100 | (k as u16),
+            Self::Observe(k) => Some(k as u16),
+            Self::Intercept(k) => Some(0x100 | (k as u16)),
+            Self::FrameTickGuard => None,
         }
     }
 }
@@ -224,6 +232,7 @@ pub(crate) enum HookKey {
     TimingFov,
     Observe(ObserveKind),
     Intercept(InterceptKind),
+    FrameTickGuard,
 }
 
 pub(crate) enum Callback {
@@ -295,10 +304,13 @@ impl SubEntry {
     }
 
     pub(crate) fn snapshot_target(generation: i64, target: HookTarget) -> Vec<Arc<SubEntry>> {
+        let Some(active_key) = target.active_key() else {
+            return Vec::new();
+        };
         ACTIVE_SUBS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&(generation, target.active_key()))
+            .get(&(generation, active_key))
             .cloned()
             .unwrap_or_default()
     }
@@ -532,6 +544,7 @@ impl HookBinding {
             HookKey::TimingFov => 1,
             HookKey::Observe(k) => k.transform_kind(),
             HookKey::Intercept(_) => 5,
+            HookKey::FrameTickGuard => 6,
         };
         format!(
             "{kind_code}\n{}\n{}\n{}\n{}\n{}",
@@ -568,7 +581,8 @@ impl ClassRegistry {
 
     fn acquire_native_user(&mut self, env: &mut Env<'_>) -> Result<()> {
         if self.native_users == 0 {
-            let hooks_cls = bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
+            let hooks_cls =
+                bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
             let observe = unsafe {
                 NativeMethod::from_raw_parts(
                     jstr(c"nativeObserve"),
@@ -609,7 +623,8 @@ impl ClassRegistry {
             return Ok(());
         }
         if self.native_users == 1 {
-            let hooks_cls = bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
+            let hooks_cls =
+                bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
             let idle = env
                 .call_static_method(
                     &hooks_cls,
@@ -800,7 +815,9 @@ pub(crate) fn acquire_timing_binding(
         {
             b.timing_owners = b.timing_owners.saturating_sub(1);
             if !b.is_active() {
-                registry.classes[c_idx].bindings.retain(HookBinding::is_active);
+                registry.classes[c_idx]
+                    .bindings
+                    .retain(HookBinding::is_active);
             }
         }
         return Err(err);
@@ -834,7 +851,9 @@ pub(crate) fn release_timing_binding(
     }
     match registry.apply_class(backend, env, c_idx, owner) {
         Ok(false) => {
-            registry.classes[c_idx].bindings.retain(HookBinding::is_active);
+            registry.classes[c_idx]
+                .bindings
+                .retain(HookBinding::is_active);
             Ok(())
         }
         Ok(true) => Ok(()),
@@ -857,6 +876,7 @@ pub(crate) fn verify_hooks_install_restore(
         HookTarget::Observe(ObserveKind::PreTick),
         HookTarget::Observe(ObserveKind::Tick),
         HookTarget::Observe(ObserveKind::Frame),
+        HookTarget::FrameTickGuard,
         HookTarget::Intercept(InterceptKind::EntityMotion),
         HookTarget::Intercept(InterceptKind::TeleportEntity),
         HookTarget::Intercept(InterceptKind::MoveEntity),
@@ -920,7 +940,9 @@ pub(crate) fn verify_hooks_install_restore(
                     for b in &mut registry.classes[c_idx].bindings {
                         b.subs.retain(|s| !Arc::ptr_eq(s, &sub));
                     }
-                    registry.classes[c_idx].bindings.retain(HookBinding::is_active);
+                    registry.classes[c_idx]
+                        .bindings
+                        .retain(HookBinding::is_active);
                 }
                 return Err(err);
             }
@@ -976,10 +998,14 @@ impl Session {
         )
     }
 
-    /// Subscribes to normal returns of `GameRenderer.pick(float)` in world.
+    /// Subscribes to normal returns of `GameRenderer.pick(float)` during frame rendering
+    /// (ignoring `pick(1.0F)` calls from `Minecraft.tick()`).
     pub fn subscribe_frames(&self, cb: impl FnMut(Frame) + Send + 'static) -> Result<Subscription> {
         self.subscribe_targets(
-            vec![HookTarget::Observe(ObserveKind::Frame)],
+            vec![
+                HookTarget::Observe(ObserveKind::Frame),
+                HookTarget::FrameTickGuard,
+            ],
             Vec::new(),
             None,
             Callback::Frame(Box::new(cb)),
@@ -1032,7 +1058,10 @@ impl Session {
         let entry = self.with_members(move |env, members| {
             let mut registry = lock_registry();
             let acquire_native = {
-                let state = session_hooks.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = session_hooks
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if state.closed {
                     return Err(BridgeError::Disconnected);
                 }
@@ -1065,8 +1094,7 @@ impl Session {
             let install_res = (|| -> Result<()> {
                 for &(target, ref method) in &resolved_methods {
                     let owner = members.class_by_runtime_name(env, method.owner)?;
-                    let ensured =
-                        registry.ensure_class_entry(&backend, env, &owner, method.owner);
+                    let ensured = registry.ensure_class_entry(&backend, env, &owner, method.owner);
                     env.delete_local_ref(owner);
                     let (c_idx, created) = ensured?;
                     if created {
@@ -1135,15 +1163,19 @@ impl Session {
                 for cls in created_classes {
                     let mut was_applied = false;
                     for &c_idx in &applied_classes {
-                        if env.is_same_object(&registry.classes[c_idx].class, &cls).unwrap_or(false) {
+                        if env
+                            .is_same_object(&registry.classes[c_idx].class, &cls)
+                            .unwrap_or(false)
+                        {
                             was_applied = true;
                             break;
                         }
                     }
                     if !was_applied
-                        && let Some(pos) = registry.classes.iter().position(|c| {
-                            env.is_same_object(&c.class, &cls).unwrap_or(false)
-                        })
+                        && let Some(pos) = registry
+                            .classes
+                            .iter()
+                            .position(|c| env.is_same_object(&c.class, &cls).unwrap_or(false))
                     {
                         let removed = registry.classes.swap_remove(pos);
                         drop(removed.class);
@@ -1155,7 +1187,10 @@ impl Session {
 
             *entry.targets.lock().unwrap_or_else(|e| e.into_inner()) = target_gens;
 
-            let mut sh_state = session_hooks.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sh_state = session_hooks
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if sh_state.closed {
                 drop(sh_state);
                 entry.deactivate();
@@ -1173,24 +1208,36 @@ impl Session {
 }
 
 fn add_active_sub(entry: Arc<SubEntry>) {
-    let targets = entry.targets.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let targets = entry
+        .targets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut map = ACTIVE_SUBS.lock().unwrap_or_else(|e| e.into_inner());
     for (gen_id, target) in targets {
-        map.entry((gen_id, target.active_key()))
-            .or_default()
-            .push(entry.clone());
+        if let Some(active_key) = target.active_key() {
+            map.entry((gen_id, active_key))
+                .or_default()
+                .push(entry.clone());
+        }
     }
 }
 
 fn remove_active_sub(entry: &SubEntry) {
-    let targets = entry.targets.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let targets = entry
+        .targets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut map = ACTIVE_SUBS.lock().unwrap_or_else(|e| e.into_inner());
     for (gen_id, target) in targets {
-        let key = (gen_id, target.active_key());
-        if let Some(list) = map.get_mut(&key) {
-            list.retain(|item| !std::ptr::eq(Arc::as_ptr(item), entry));
-            if list.is_empty() {
-                map.remove(&key);
+        if let Some(active_key) = target.active_key() {
+            let key = (gen_id, active_key);
+            if let Some(list) = map.get_mut(&key) {
+                list.retain(|item| !std::ptr::eq(Arc::as_ptr(item), entry));
+                if list.is_empty() {
+                    map.remove(&key);
+                }
             }
         }
     }
@@ -1215,7 +1262,8 @@ extern "system" fn native_observe(
             if !sub.is_active() {
                 continue;
             }
-            let (Some(backend), Some(members)) = (sub.backend.upgrade(), sub.members.upgrade()) else {
+            let (Some(backend), Some(members)) = (sub.backend.upgrade(), sub.members.upgrade())
+            else {
                 continue;
             };
             let Ok(_op_guard) = sub.lifecycle.admit() else {
@@ -1435,7 +1483,9 @@ mod tests {
     #[test]
     fn error_queue_is_bounded_and_fifo() {
         let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
-        let backend = Arc::new(Backend::Fake(crate::session::tests::FakeBackend::new_for_tests()));
+        let backend = Arc::new(Backend::Fake(
+            crate::session::tests::FakeBackend::new_for_tests(),
+        ));
         let members = Weak::new();
         let entry = Arc::new(SubEntry {
             active: AtomicBool::new(true),
@@ -1473,7 +1523,9 @@ mod tests {
     #[test]
     fn self_unsubscribe_does_not_deadlock_while_in_flight() {
         let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
-        let backend = Arc::new(Backend::Fake(crate::session::tests::FakeBackend::new_for_tests()));
+        let backend = Arc::new(Backend::Fake(
+            crate::session::tests::FakeBackend::new_for_tests(),
+        ));
         let sub_slot: Arc<Mutex<Option<Subscription>>> = Arc::new(Mutex::new(None));
         let sub_slot_cb = sub_slot.clone();
         let entry = Arc::new(SubEntry {

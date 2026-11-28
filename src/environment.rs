@@ -241,7 +241,7 @@ pub(crate) fn detect_and_prove(env: &mut Env<'_>) -> Result<DetectedSession> {
     let mut fallback_loader_index: Option<usize> = None;
 
     for (index, loader) in loaders.iter().enumerate() {
-        let Some(cls) = try_load_class(env, loader, &client_binary)? else {
+        let Some(cls) = find_loaded_class(env, loader, &client_binary)? else {
             continue;
         };
         if let Some(existing) = matched_class.as_ref() {
@@ -267,7 +267,7 @@ pub(crate) fn detect_and_prove(env: &mut Env<'_>) -> Result<DetectedSession> {
         return Err(BridgeError::UnsupportedEnvironment {
             detected: Some(environment),
             reason: format!(
-                "could not load {PROOF_CLIENT_SYMBOL} class from any candidate classloader"
+                "could not find loaded {PROOF_CLIENT_SYMBOL} class in any candidate classloader"
             ),
         });
     };
@@ -531,6 +531,34 @@ fn push_loader_chain<'local>(
         current = parent;
     }
     Ok(())
+}
+
+fn find_loaded_class<'local>(
+    env: &mut Env<'local>,
+    loader: &JObject<'local>,
+    binary_name: &str,
+) -> Result<Option<JClass<'local>>> {
+    let jname = env
+        .new_string(binary_name)
+        .map_err(|e| map_local_jni_error(env, e))?;
+    let outcome = env.call_method(
+        loader,
+        jstr(c"findLoadedClass"),
+        msig("(Ljava/lang/String;)Ljava/lang/Class;").method_signature(),
+        &[(&jname).into()],
+    );
+    env.delete_local_ref(jname);
+
+    let obj = outcome
+        .and_then(|v| v.l())
+        .map_err(|e| map_local_jni_error(env, e))?;
+    if obj.is_null() {
+        env.delete_local_ref(obj);
+        return Ok(None);
+    }
+    env.cast_local::<JClass>(obj)
+        .map(Some)
+        .map_err(|e| map_local_jni_error(env, e))
 }
 
 fn has_class<'local>(

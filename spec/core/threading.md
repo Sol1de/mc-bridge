@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | `subscribe_pre_tick(cb)` | head of `LocalPlayer.sendPosition()` | after the player's movement of the tick, **before** the movement packet; not while riding (the game sends vehicle packets instead) |
 | `subscribe_ticks(cb)` | end of `Minecraft.tick()` | **after** the movement packet; also on the title screen |
-| `subscribe_frames(cb)` | return of `GameRenderer.pick(float)` | once per rendered frame, after the crosshair target is updated; `Frame.partial_tick` is `pick`'s argument |
+| `subscribe_frames(cb)` | return of `GameRenderer.pick(float)` | once per rendered frame, after the crosshair target is updated (`pick(1.0F)` calls from `Minecraft.tick()` are ignored); `Frame.partial_tick` is `pick`'s argument |
 
 Callbacks run on the game thread; no callback runs after its unsubscribe returns.
 
