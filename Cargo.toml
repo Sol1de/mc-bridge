@@ -8,5 +8,5 @@ repository = "https://github.com/Sol1de/mc-bridge"
 readme = "README.md"
 
 [dependencies]
-jvm-link = "0.1.0"
+jvm-link = { version = "0.2.0", features = ["jvmti"] }
 mc-mappings = "0.1.0"

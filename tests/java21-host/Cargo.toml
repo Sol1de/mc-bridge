@@ -11,6 +11,6 @@ doctest = false
 
 [dependencies]
 mc-bridge = { path = "../.." }
-jvm-link = "0.1.0"
+jvm-link = "0.2.0"
 mc-mappings = "0.1.0"
 jni = { version = "=0.22.4", default-features = false }

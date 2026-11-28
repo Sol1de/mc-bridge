@@ -9,9 +9,10 @@ input and client-state APIs. mc-mappings `data_version` 2 provides the catalog s
 The Java 21 technical host exercises both Minecraft versions with isolated fixtures. Run it with
 `tests/java21-host/run.ps1 -JavaHome <JDK 21 path>`.
 
-The camera evaluates FOV at the current tick endpoint. Tick scale updates the timer and the
-current level's tick rate at the time of the call. Exact render-frame FOV and automatic tick-rate
-reapplication on level or server ticking changes require the production frame and tick hooks.
+Camera reads and tick-scale writes install their timing hooks on demand through jvm-link 0.2.
+Camera reads use the FOV computed by the world renderer, with a tick-end estimate until the first
+observed render. The tick hook reapplies the configured rate when the level or its tick rate
+changes, including after setting the scale on the title screen.
 
 ## Specification
 

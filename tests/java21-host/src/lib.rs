@@ -32,6 +32,9 @@ mod player;
 #[path = "../../../src/session.rs"]
 mod session;
 #[allow(dead_code)]
+#[path = "../../../src/timing_hooks.rs"]
+mod timing_hooks;
+#[allow(dead_code)]
 #[path = "../../../src/world.rs"]
 mod world;
 

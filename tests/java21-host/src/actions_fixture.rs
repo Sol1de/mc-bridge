@@ -1,4 +1,8 @@
-use jni::sys::{JNIEnv, jboolean, jclass};
+use jni::{
+    jni_sig, jni_str,
+    objects::JClass,
+    sys::{JNIEnv, jboolean, jclass},
+};
 use mc_bridge::{BlockPos, Bridge, BridgeError, Direction, GameOptions, Hand, Hit, Key, Vec3};
 
 /// # Safety
@@ -117,6 +121,66 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkActions(
             assert_eq!(session.item_cooldown().unwrap(), None);
         }
         session.disconnect().unwrap();
+    })
+    .is_ok()
+    .into()
+}
+
+/// # Safety
+/// Called on the dedicated fixture's game thread with its client's class.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_PlayerFixture_checkTiming(
+    _: *mut JNIEnv,
+    _: jclass,
+    client: jclass,
+) -> jboolean {
+    std::panic::catch_unwind(|| {
+        let session = unsafe { Bridge::connect() }.unwrap();
+        let other = unsafe { Bridge::connect() }.unwrap();
+        session.set_tick_scale(2.0).unwrap();
+        assert_eq!(session.camera().unwrap().unwrap().fov_degrees, 90.0);
+        assert_eq!(other.camera().unwrap().unwrap().fov_degrees, 90.0);
+
+        let connection = unsafe { jvm_link::Connection::connect_existing() }.unwrap();
+        let advance = |stage: i32| {
+            connection
+                .with_env(|env| {
+                    let client = unsafe { JClass::from_raw(env, client) };
+                    Ok(env
+                        .call_static_method(
+                            &client,
+                            jni_str!("timingStage"),
+                            jni_sig!("(I)F"),
+                            &[stage.into()],
+                        )?
+                        .f()?)
+                })
+                .unwrap()
+        };
+        assert_eq!(advance(0), 40.0);
+        assert_eq!(advance(1), 40.0);
+        let camera = session.camera().unwrap().unwrap();
+        assert_eq!(camera.fov_degrees, 82.5);
+        assert!(camera.third_person);
+        assert_eq!(
+            camera.position,
+            Vec3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0
+            }
+        );
+        session.disconnect().unwrap();
+        assert_eq!(advance(1), 10.0);
+        assert_eq!(other.camera().unwrap().unwrap().fov_degrees, 82.5);
+        other.disconnect().unwrap();
+        let title_session = unsafe { Bridge::connect() }.unwrap();
+        advance(2);
+        assert_eq!(title_session.camera().unwrap(), None);
+        title_session.set_tick_scale(2.0).unwrap();
+        assert_eq!(advance(0), 40.0);
+        title_session.disconnect().unwrap();
+        connection.close().unwrap();
     })
     .is_ok()
     .into()

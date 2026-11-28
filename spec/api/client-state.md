@@ -14,7 +14,8 @@
 ### `camera() -> Option<Camera>`
 
 Camera of the last rendered frame: position, rotation, effective FOV (`GameRenderer.getFov`),
-third person (`Camera.isDetached`).
+third person (`Camera.isDetached`). Until the session observes a world render, FOV is estimated
+at the current tick endpoint.
 
 - **Out of world:** `None`
 - **Criteria:** follows F5 and FOV effects
@@ -68,7 +69,7 @@ Game's attack miss cooldown in ticks.
 Client tick speed relative to vanilla (`1.0` = vanilla). The setter writes the client timer's
 `msPerTick` **and** the client level's tick rate, since the timer uses the larger of the two
 (`Math.max`, checked by disassembly); re-applied when the level or the server's ticking state
-changes.
+changes while a session with the tick-scale hook is connected.
 
 - **Out of world:** scale kept on the title screen
 - **Criteria:** `<= 0` or non-finite → `InvalidArgument`; `set_tick_scale(2.0)` doubles ticks per

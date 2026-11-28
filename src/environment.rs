@@ -3,7 +3,7 @@ use jvm_link::jni::{
     self, Env,
     objects::{JByteArray, JClass, JObject, JObjectArray},
     refs::Global,
-    signature::RuntimeMethodSignature,
+    signature::{RuntimeFieldSignature, RuntimeMethodSignature},
     strings::JNIStr,
 };
 use mc_mappings::{ClassId, Dataset, Launcher, Loader, ResolveError, Selection};
@@ -343,6 +343,10 @@ pub(crate) fn jstr(c: &'static CStr) -> &'static JNIStr {
 
 pub(crate) fn msig(sig: &str) -> RuntimeMethodSignature {
     RuntimeMethodSignature::from_str(sig).expect("valid static JNI method signature")
+}
+
+pub(crate) fn fsig(sig: &str) -> RuntimeFieldSignature {
+    RuntimeFieldSignature::from_str(sig).expect("valid static JNI field signature")
 }
 
 fn internal_to_binary_name(internal: &str) -> String {

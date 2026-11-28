@@ -1,6 +1,7 @@
 use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
 use crate::dispatch::Dispatcher;
 use crate::world::WorldCache;
+use crate::timing_hooks::TimingHooks;
 use jvm_link::jni::{
     self, Env,
     objects::{JClass, JObject},
@@ -118,10 +119,11 @@ impl SessionContext {
 pub struct Session {
     lifecycle: Mutex<Lifecycle>,
     drained: Condvar,
-    backend: Arc<Backend>,
+    pub(crate) backend: Arc<Backend>,
     context: SessionContext,
     dispatcher: Arc<Dispatcher>,
     pub(crate) world_cache: Arc<Mutex<WorldCache>>,
+    pub(crate) timing_hooks: Arc<TimingHooks>,
 }
 
 struct Lifecycle {
@@ -188,9 +190,9 @@ impl Session {
         drop(guard);
         let dispatcher = Arc::new(Dispatcher::default());
         let world_cache = Arc::new(Mutex::new(WorldCache::default()));
-        if context.members.is_some() {
-            // LIFO release order: native entry points (Dispatcher) first, then WorldCache,
-            // then MemberCache, then jvm-link Connection::close().
+        let timing_hooks = Arc::new(TimingHooks::default());
+        if let Some(members) = &context.members {
+            // LIFO release order: timing hooks, dispatcher, world cache, member cache and JVM.
             let world_cache = world_cache.clone();
             resources.push(move |backend| {
                 backend.with_env(|_| {
@@ -201,12 +203,16 @@ impl Session {
             });
             let dispatcher = dispatcher.clone();
             resources.push(move |backend| dispatcher.release(backend));
+            let hooks = timing_hooks.clone();
+            let members = members.clone();
+            resources.push(move |backend| hooks.release(backend, &members));
         }
         Ok(Self {
             backend: Arc::new(backend),
             context,
             dispatcher,
             world_cache,
+            timing_hooks,
             drained: Condvar::new(),
             lifecycle: Mutex::new(Lifecycle {
                 state: SessionState::Connected,
@@ -525,6 +531,14 @@ pub(crate) enum Backend {
 }
 
 impl Backend {
+    pub(crate) fn jvmti_session(&self) -> Result<jvm_link::JvmtiSession<'_>> {
+        match self {
+            Self::Jvm(connection) => connection.jvmti_session().map_err(map_jvm_error),
+            #[cfg(test)]
+            Self::Fake(_) => Err(BridgeError::GameThreadUnavailable),
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_env<T>(
         &self,
@@ -571,7 +585,7 @@ impl Backend {
     }
 }
 
-fn map_jvm_error(error: jvm_link::Error) -> BridgeError {
+pub(crate) fn map_jvm_error(error: jvm_link::Error) -> BridgeError {
     match error {
         jvm_link::Error::Closing | jvm_link::Error::Closed => BridgeError::Disconnected,
         // shortcut: only reachable if jvm-link itself throws outside Backend::with_env

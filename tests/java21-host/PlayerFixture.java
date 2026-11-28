@@ -13,6 +13,7 @@ final class PlayerFixture {
     private static native boolean checkWorld(int stage);
     private static native boolean checkInventory(int stage);
     private static native boolean checkActions(boolean inWorld);
+    private static native boolean checkTiming(Class<?> client);
     private static native boolean checkDisconnect();
 
     static void run(Path output, String version) throws Exception {
@@ -28,6 +29,10 @@ final class PlayerFixture {
                     .replace("__FALL__", legacy ? "float fallDistance = 1.25f" : "double fallDistance = 1.234567890123")
                     .replace("__LOCATION__", legacy ? "location" : "identifier")
                     .replace("__TIMER__", legacy ? "timer" : "deltaTracker")
+                    .replace("__FOV__", legacy ? "double" : "float")
+                    .replace("__CAMERA_POS__", legacy ? "getPosition" : "position")
+                    .replace("__CAMERA_YAW__", legacy ? "getYRot" : "yRot")
+                    .replace("__CAMERA_PITCH__", legacy ? "getXRot" : "xRot")
                     .replace("__WINDOW__", legacy ? "getWindow" : "handle")
                     .replace("__RESOURCE__", locationClass)
                     .replace("__ID__", legacy ? "getId" : "id")
@@ -82,6 +87,9 @@ final class PlayerFixture {
                 render.submit(() -> client.getMethod("verifyActions", boolean.class)
                         .invoke(null, inWorld)).get();
             }
+            if (!render.submit(() -> checkTiming(client)).get()) {
+                throw new AssertionError(version + " timing hooks failed");
+            }
             if (!checkDisconnect()) {
                 throw new AssertionError(version + " safe retryable disconnect failed");
             }
@@ -127,6 +135,32 @@ final class PlayerFixture {
                 private T value;
                 public OptionInstance(T value) { this.value = value; }
                 public T get() { return value; }
+            }
+            """),
+        Map.entry("net/minecraft/client/Camera", """
+            package net.minecraft.client;
+            import net.minecraft.world.phys.Vec3;
+            public class Camera {
+                public Vec3 __CAMERA_POS__() { return new Vec3(1, 2, 3); }
+                public float __CAMERA_YAW__() { return 10; }
+                public float __CAMERA_PITCH__() { return 20; }
+                public boolean isDetached() { return true; }
+            }
+            """),
+        Map.entry("net/minecraft/client/renderer/GameRenderer", """
+            package net.minecraft.client.renderer;
+            import net.minecraft.client.Camera;
+            public class GameRenderer {
+                private final Camera camera = new Camera();
+                public Camera getMainCamera() { return camera; }
+                private __FOV__ getFov(Camera camera, float partialTick, boolean worldFov) {
+                    if (!worldFov) return 70;
+                    return 80 + (partialTick * 10);
+                }
+                public void render() {
+                    getFov(camera, 0.25f, true);
+                    getFov(camera, 0.75f, false);
+                }
             }
             """),
         Map.entry("net/minecraft/client/DeltaTracker", """
@@ -382,6 +416,8 @@ final class PlayerFixture {
                 public final MouseHandler mouseHandler = new MouseHandler();
                 public final Options options = new Options();
                 public final DeltaTracker.Timer __TIMER__ = new DeltaTracker.Timer(20.0f);
+                public final net.minecraft.client.renderer.GameRenderer gameRenderer =
+                        new net.minecraft.client.renderer.GameRenderer();
                 private int rightClickDelay, missTime;
                 public Window getWindow() { onGameThread(); return new Window(); }
                 public static Minecraft getInstance() { return INSTANCE; }
@@ -476,6 +512,26 @@ final class PlayerFixture {
                             throw new AssertionError("attack or effective tick interval");
                         }
                     }
+                }
+                public void tick() {
+                    onGameThread();
+                }
+                public static float timingStage(int stage) {
+                    onGameThread();
+                    if (stage == 0) {
+                        INSTANCE.level = new ClientLevel();
+                        if (INSTANCE.player == null) INSTANCE.player = new LocalPlayer();
+                    } else if (stage == 2) {
+                        INSTANCE.level = null;
+                        INSTANCE.player = null;
+                        INSTANCE.tick();
+                        return 0.0f;
+                    } else {
+                        INSTANCE.level.tickRateManager().setTickRate(10.0f);
+                    }
+                    INSTANCE.tick();
+                    INSTANCE.gameRenderer.render();
+                    return INSTANCE.level.tickRateManager().tickrate();
                 }
             }
             """),

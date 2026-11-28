@@ -1,7 +1,8 @@
 use crate::{
     BridgeError, Result, Rotation, Session, Vec3,
-    environment::{jstr, map_local_jni_error, msig},
+    environment::{fsig, jstr, map_local_jni_error, msig},
     mapped::Mapped,
+    timing_hooks::TimingHook,
 };
 use jvm_link::jni::{
     objects::{JObject, JValue},
@@ -49,16 +50,37 @@ const RIGHT_CLICK_DELAY: &str = "minecraft.client.right_click_delay";
 const MISS_TIME: &str = "minecraft.client.miss_time";
 
 impl Session {
-    /// Reads the main camera and evaluates effective FOV at the current tick endpoint.
+    /// Reads the main camera and the effective FOV from its last world render.
     pub fn camera(&self) -> Result<Option<Camera>> {
-        self.with_player(|game, client, _| {
+        let hooks = self.timing_hooks.clone();
+        let backend = self.backend.clone();
+        self.with_player(move |game, client, _| {
+            let state = hooks.acquire(&backend, game.env, game.members, TimingHook::Fov)?;
             let renderer = game.field_object(client, "minecraft.client.game_renderer")?;
             let camera = game.call_object(&renderer, "minecraft.game_renderer.get_main_camera")?;
             let position = game.call_object(&camera, "minecraft.camera.get_position")?;
-            // shortcut: evaluate at the current tick endpoint until the render hook provides partial ticks.
-            let fov_degrees = game
-                .members
-                .call_game_renderer_get_fov(game.env, &renderer, &camera, 1.0, true)?;
+            let rendered_fov = game
+                .env
+                .get_field(&state, jstr(c"fov"), fsig("F").field_signature())
+                .and_then(|value| value.f())
+                .map_err(|error| map_local_jni_error(game.env, error))?;
+            let fov_degrees = if rendered_fov.is_nan() {
+                // The session may open between frames, before it can observe a render.
+                let fov = game
+                    .members
+                    .call_game_renderer_get_fov(game.env, &renderer, &camera, 1.0, true)?;
+                game.env
+                    .set_field(
+                        &state,
+                        jstr(c"fov"),
+                        fsig("F").field_signature(),
+                        f32::NAN.into(),
+                    )
+                    .map_err(|error| map_local_jni_error(game.env, error))?;
+                fov
+            } else {
+                rendered_fov
+            };
             Ok(Camera {
                 position: Vec3 {
                     x: game.field_double(&position, "minecraft.vec3.x")?,
@@ -187,17 +209,22 @@ impl Session {
 
     /// Reads the client timer speed relative to 20 ticks per second.
     pub fn tick_scale(&self) -> Result<f32> {
-        self.with_game_thread(|env, members, client| {
+        let hooks = self.timing_hooks.clone();
+        self.with_game_thread(move |env, members, client| {
+            hooks.check_tick_error(env, members)?;
             let mut game = Mapped { env, members };
             let timer = game.field_object(client, "minecraft.client.timer")?;
             Ok(BASE_MS_PER_TICK / game.field_float(&timer, MS_PER_TICK)?)
         })
     }
 
-    /// Sets the speed of the client timer and the current level's tick rate at the time of the call.
+    /// Sets the client timer and maintains the level tick rate while the hook is active.
     pub fn set_tick_scale(&self, scale: f32) -> Result<()> {
         let (ms, rate) = tick_timing(scale)?;
+        let hooks = self.timing_hooks.clone();
+        let backend = self.backend.clone();
         self.with_game_thread(move |env, members, client| {
+            let state = hooks.acquire(&backend, env, members, TimingHook::Tick)?;
             let mut game = Mapped { env, members };
             let timer = game.field_object(client, "minecraft.client.timer")?;
             let previous = game.field_float(&timer, MS_PER_TICK)?;
@@ -208,7 +235,6 @@ impl Session {
                 Some(game.call_object(&level, "minecraft.client_level.tick_rate_manager")?)
             };
             game.write_fields(&timer, Primitive::Float, [(MS_PER_TICK, ms.into())])?;
-            // shortcut: reapply after level or server rate changes once production tick hooks are available.
             if let Some(manager) = manager
                 && let Err(error) = game.call(
                     &manager,
@@ -221,6 +247,14 @@ impl Session {
                 game.write_fields(&timer, Primitive::Float, [(MS_PER_TICK, previous.into())])?;
                 return Err(error);
             }
+            game.env
+                .call_method(
+                    &state,
+                    jstr(c"setRate"),
+                    msig("(F)V").method_signature(),
+                    &[rate.into()],
+                )
+                .map_err(|error| map_local_jni_error(game.env, error))?;
             Ok(())
         })
     }

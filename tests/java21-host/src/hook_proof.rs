@@ -1,4 +1,8 @@
-use jni::{jni_sig, jni_str, sys};
+use jni::{
+    jni_sig, jni_str,
+    objects::{JObject, JString},
+    sys,
+};
 use jvm_link::Connection;
 use mc_mappings::{Dataset, ResolveError};
 use std::{
@@ -218,4 +222,52 @@ fn inline(connection: &Connection) -> jvm_link::Result<i32> {
             )?
             .i()?)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_HookHost_verifyTimingArtifact(
+    _: *mut sys::JNIEnv,
+    _: sys::jclass,
+    profile: sys::jstring,
+    loader: sys::jobject,
+) -> sys::jboolean {
+    use crate::{
+        members::MemberCache,
+        session::Backend,
+        timing_hooks::{TimingHook, TimingHooks},
+    };
+
+    let result = std::panic::catch_unwind(|| {
+        let backend = Backend::Jvm(unsafe { Connection::connect_existing() }.unwrap());
+        backend
+            .with_env(|env| {
+                let profile = unsafe { JString::from_raw(env, profile) }.try_to_string(env)?;
+                let mut parts = profile.split('/');
+                let version = parts.next().unwrap();
+                let launcher = crate::parse_launcher(parts.next().unwrap());
+                let loader_kind = crate::parse_loader(parts.next().unwrap());
+                let selection = crate::environment::dataset()
+                    .unwrap()
+                    .select(version, launcher, loader_kind)
+                    .unwrap();
+                let loader = unsafe { JObject::from_raw(env, loader) };
+                let members = MemberCache::new(selection, env.new_global_ref(&loader)?);
+                let hooks = TimingHooks::default();
+                let installed = [TimingHook::Tick, TimingHook::Fov]
+                    .into_iter()
+                    .try_for_each(|hook| hooks.acquire(&backend, env, &members, hook).map(|_| ()));
+                let released = hooks.release(&backend, &members);
+                members.destroy_in_env(env);
+                Ok(installed.and(released))
+            })
+            .and_then(|result| result)
+    });
+    match result {
+        Ok(Ok(())) => true.into(),
+        Ok(Err(error)) => {
+            eprintln!("production timing hooks: {error}");
+            false.into()
+        }
+        Err(_) => false.into(),
+    }
 }

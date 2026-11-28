@@ -54,7 +54,10 @@ with `-HookArtifacts`.
 - Release held objects in arrival order on the game thread. Consume a one-use bypass
   matching the method, listener and object identity. A different send nested during release
   still invokes the callback. The host verifies replacement and retention using fixture
-  packet values, including an outgoing mutation that survives release.
+  packet values, including an outgoing mutation that survives release. It checks selective
+  release in arrival order, drop, unchanged delivery and subscription errors for non-finite
+  mutations, and release without further packet callbacks on unsubscribe. A simulated server
+  disconnect discards held packets before a new listener takes over.
 - Disable the active generation on the game thread, release held objects and restore
   method bodies before closing the callback connection. A returning obsolete frame can
   still call the Java trampoline after a retransformation. Its generation makes it inert
@@ -74,13 +77,23 @@ the actual class and classloader. Check that the callback helper is visible from
 target class, including module readability if applicable. See the
 [Java 21 JVMTI specification](https://docs.oracle.com/en/java/javase/21/docs/specs/jvmti.html#RetransformClasses).
 
-JL-6 (J6) is a blocking dependency in Kaneo. Its callback-free session ownership is the
-foundation. The native callback registration and retransformation plumbing still need to
-be exposed by `jvm-link`. Keep a stable Java trampoline and its native code resident until
+The `jvmti` feature of `jvm-link` 0.2 exposes class-file hooks and retransformation. The
+camera and tick-scale operations use it to install and restore their Java-only timing
+hooks. The transform runs outside the JVMTI callback. The callback captures the baseline
+and supplies a replacement only if that baseline still matches.
+
+For the subscription hooks, keep a stable Java trampoline and its native code resident until
 all admitted native entries have returned. On a restoration error, leave admission disabled
 and retain the required resources for retry. Route a disconnect requested inside a callback
 to the game loop after that callback has returned. Check the connection before replaying held
 packets and discard its queue when it closes.
+
+Regenerate the embedded timing classes with the Java 21 compiler.
+
+```powershell
+javac --patch-module java.base=src -g:none -d target/timing-java src/TimingTransform.java src/McBridgeTiming.java
+Copy-Item -LiteralPath 'target/timing-java/jdk/internal/org/objectweb/asm/commons/TimingTransform.class', 'target/timing-java/jdk/internal/org/objectweb/asm/commons/TimingTransform$Exit.class', 'target/timing-java/java/lang/McBridgeTiming.class' -Destination src
+```
 
 ## Validation
 
@@ -92,6 +105,11 @@ packets and discard its queue when it closes.
 | Standard Forge 1.21 and 1.21.11 | The same checks pass on the patched clients from Forge 51.0.0 and 61.2.5. |
 | Lunar 1.21 and 1.21.11 without Fabric | The scheduler probe passes on both caches. HotSpot rejects retransformation of the raw cached hook classes with `invalid class`. |
 | Lunar 1.21 and 1.21.11 with Fabric | HotSpot rejects direct definition of the cached scheduler class because a cached constructor declares zero local slots. |
+
+The production timing hooks install and restore successfully on both Vanilla client JARs in
+the technical JVM. The session fixtures for both versions exercise the captured world FOV and
+the reapplied tick rate after a level change, a server-rate change and joining from the title
+screen.
 
 The title-screen fixture schedules ticks at a 50 ms period and checks one callback per
 tick at 20 ± 1 Hz. The Lunar live checks require class bytes after processing by its loader.

@@ -15,6 +15,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.DoubleUnaryOperator;
 import java.util.zip.ZipFile;
 import jdk.internal.org.objectweb.asm.ClassWriter;
 import jdk.internal.org.objectweb.asm.Type;
@@ -29,6 +30,7 @@ public final class HookHost {
     private static native boolean openCallbacks();
     private static native boolean closeCallbacks();
     private static native int nativeHook();
+    private static native boolean verifyTimingArtifact(String profile, ClassLoader loader);
 
     public static void premain(String args, Instrumentation agent) { instrumentation = agent; }
 
@@ -104,12 +106,13 @@ public final class HookHost {
                 HookTransform.rewrite(bytes, entry.getValue(), 0);
             }
             System.out.println(profile + " artifact bytecode OK");
-            if (libraries != null) verifyLoadedArtifact(zip, targets, libraries);
+            if (libraries != null) verifyLoadedArtifact(zip, targets, libraries, profile);
         }
         if (libraries != null) System.out.println(profile + " artifact live dispatch/install/restore OK");
     }
 
-    private static void verifyLoadedArtifact(ZipFile zip, Map<String, HookTransform.Target> targets, URL[] libraries)
+    private static void verifyLoadedArtifact(ZipFile zip, Map<String, HookTransform.Target> targets, URL[] libraries,
+                                             String profile)
             throws Exception {
         try (var loader = new URLClassLoader(libraries, HookHost.class.getClassLoader()) {
             @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
@@ -154,6 +157,7 @@ public final class HookHost {
                 instrumentation.removeTransformer(transformer);
                 if (retransformed) instrumentation.retransformClasses(owners);
             }
+            check(verifyTimingArtifact(profile, loader), "production timing hooks on " + profile);
         }
     }
 
@@ -198,7 +202,7 @@ public final class HookHost {
     public static Object intercept(int generation, String event, Object receiver, Object packet) {
         var f = fixture;
         if (generation == 0 || f == null || !f.sameThread() || generation != f.activeGeneration
-                || receiver != f.listener) return packet;
+                || !f.packetsSubscribed || f.listener == null || receiver != f.listener) return packet;
         if (event.equals("send") && !f.outgoing.isInstance(packet)) return packet;
         var bypass = f.bypass;
         if (bypass != null && bypass.event.equals(event) && bypass.receiver == receiver && bypass.packet == packet) {
@@ -207,13 +211,40 @@ public final class HookHost {
         }
         check(nativeHook() == 42, "native packet callback on the game thread");
         f.trace.add(event);
-        if (event.equals("motion") && f.payload.get(packet) == 3) packet = f.packet("motion", 0);
-        if (event.equals("send")) f.payload.compute(packet, (key, value) -> value + 10);
-        if (f.hold) {
-            f.held.add(new Held(event, receiver, packet));
-            return null;
+        PacketKind kind = PacketKind.of(event);
+        int original = f.payload.get(packet);
+        double proposed = switch (kind) {
+            case ENTITY_MOTION -> f.motionMutation.applyAsDouble(original);
+            case MOVE_PLAYER -> f.outgoingMutation.applyAsDouble(original);
+            case ENTITY_POSITION -> original;
+        };
+        if (!Double.isFinite(proposed)) {
+            f.subscriptionErrors.add(kind);
+            return packet;
         }
-        return packet;
+        if (f.decision == Decision.DROP) return null;
+        if (proposed != original) {
+            if (kind == PacketKind.ENTITY_MOTION) packet = f.packet("motion", (int) proposed);
+            else f.payload.put(packet, (int) proposed);
+        }
+        if (f.decision == Decision.PASS) return packet;
+        f.held.add(new Held(event, receiver, packet));
+        return null;
+    }
+
+    private enum Decision { PASS, DROP, HOLD }
+
+    private enum PacketKind {
+        ENTITY_MOTION, ENTITY_POSITION, MOVE_PLAYER;
+
+        static PacketKind of(String event) {
+            return switch (event) {
+                case "motion" -> ENTITY_MOTION;
+                case "teleport", "move", "sync" -> ENTITY_POSITION;
+                case "send" -> MOVE_PLAYER;
+                default -> throw new AssertionError(event);
+            };
+        }
     }
 
     private record Held(String event, Object receiver, Object packet) {}
@@ -255,15 +286,22 @@ public final class HookHost {
         private final Thread gameThread;
         private final Map<String, Method> methods = new HashMap<>();
         private final Map<Class<?>, List<HookTransform.Target>> hooks = new LinkedHashMap<>();
-        private final Object client, player, renderer, listener;
+        private final Object client, player, renderer;
+        private Object listener;
         private final Class<?> outgoing;
         private final Map<Object, Integer> payload = new IdentityHashMap<>();
         private final List<String> trace = new ArrayList<>();
         private final List<Held> held = new ArrayList<>();
+        private final List<PacketKind> subscriptionErrors = new ArrayList<>();
+        private final DoubleUnaryOperator defaultMotion = value -> value == 3 ? 0 : value;
+        private final DoubleUnaryOperator defaultOutgoing = value -> value + 10;
+        private DoubleUnaryOperator motionMutation = defaultMotion;
+        private DoubleUnaryOperator outgoingMutation = defaultOutgoing;
+        private Decision decision = Decision.PASS;
         private HookTransform transformer;
         private Held bypass;
         private int generation, activeGeneration, ticks;
-        private boolean hold, world, riding;
+        private boolean packetsSubscribed, world, riding;
         private Runnable insideTick, insideNativeCallback;
         private float crosshair;
 
@@ -314,6 +352,7 @@ public final class HookHost {
                 instrumentation.retransformClasses(hooks.keySet().toArray(Class<?>[]::new));
                 candidate.verifyInstalled();
                 if (!openCallbacks()) throw new IllegalStateException("open native callbacks");
+                packetsSubscribed = true;
                 activeGeneration = generation;
             } catch (Exception failure) {
                 remove();
@@ -324,7 +363,7 @@ public final class HookHost {
         void remove() {
             activeGeneration = 0;
             if (transformer == null) return;
-            releaseHeld();
+            unsubscribePackets();
             instrumentation.removeTransformer(transformer);
             try {
                 instrumentation.retransformClasses(hooks.keySet().toArray(Class<?>[]::new));
@@ -335,10 +374,25 @@ public final class HookHost {
             }
         }
 
-        private void releaseHeld() {
-            var pending = List.copyOf(held);
+        private void unsubscribePackets() {
+            packetsSubscribed = false;
+            releaseHeld(null);
+        }
+
+        private void closeServerConnection() {
+            listener = null;
             held.clear();
+        }
+
+        private void releaseHeld(PacketKind kind) {
+            var pending = new ArrayList<Held>();
+            held.removeIf(item -> {
+                if (kind != null && PacketKind.of(item.event) != kind) return false;
+                pending.add(item);
+                return true;
+            });
             for (var item : pending) {
+                if (item.receiver != listener) continue;
                 bypass = item;
                 try { call(item.event, item.receiver, item.packet); }
                 finally { bypass = null; }
@@ -375,14 +429,17 @@ public final class HookHost {
                         expect(event, "body:" + event + ":5");
                     }
                 }
-                hold = true;
+                decision = Decision.HOLD;
                 call("motion", listener, packet("motion", 3));
                 call("send", listener, packet("outgoing", 2));
                 call("send", listener, packet("outgoing", 4));
                 expect("motion", "send", "send");
-                hold = false;
-                releaseHeld();
-                expect("body:motion:0", "body:send:12", "send", "body:send:17", "body:send:14");
+                decision = Decision.PASS;
+                releaseHeld(PacketKind.MOVE_PLAYER);
+                expect("body:send:12", "send", "body:send:17", "body:send:14");
+                releaseHeld(PacketKind.ENTITY_MOTION);
+                expect("body:motion:0");
+                verifyPacketLifecycle();
                 return null;
             });
             Object incoming = onGame(() -> packet("motion", 3));
@@ -394,7 +451,7 @@ public final class HookHost {
             });
             verifyCadence();
             onGame(() -> {
-                hold = true;
+                decision = Decision.HOLD;
                 call("send", listener, packet("outgoing", 5));
                 expect("send");
                 insideTick = () -> {
@@ -412,11 +469,11 @@ public final class HookHost {
                 call("tick", client);
                 expect("body:send:1");
                 install();
-                hold = false;
+                decision = Decision.PASS;
                 call("tick", client);
                 expect("pre", "send", "body:send:11", "tick");
 
-                hold = true;
+                decision = Decision.HOLD;
                 call("send", listener, packet("outgoing", 6));
                 expect("send");
                 insideNativeCallback = () -> {
@@ -435,6 +492,49 @@ public final class HookHost {
                 expect("body:send:16", "body:send:1");
                 return null;
             });
+        }
+
+        private void verifyPacketLifecycle() {
+            decision = Decision.DROP;
+            call("send", listener, packet("outgoing", 8));
+            expect("send");
+
+            motionMutation = value -> Double.NaN;
+            outgoingMutation = value -> Double.POSITIVE_INFINITY;
+            decision = Decision.HOLD;
+            call("motion", listener, packet("motion", 3));
+            call("send", listener, packet("outgoing", 8));
+            expect("motion", "body:motion:3", "send", "body:send:8");
+            check(subscriptionErrors.equals(List.of(PacketKind.ENTITY_MOTION, PacketKind.MOVE_PLAYER)),
+                    "invalid mutations reported to the subscription");
+            check(held.isEmpty(), "invalid mutations override Hold");
+            motionMutation = defaultMotion;
+            outgoingMutation = defaultOutgoing;
+
+            call("teleport", listener, packet("teleport", 5));
+            call("move", listener, packet("move", 6));
+            expect("teleport", "move");
+            releaseHeld(PacketKind.ENTITY_POSITION);
+            expect("body:teleport:5", "body:move:6");
+
+            call("motion", listener, packet("motion", 3));
+            call("send", listener, packet("outgoing", 4));
+            expect("motion", "send");
+            var listenerType = listener.getClass();
+            closeServerConnection();
+            listener = instance(listenerType);
+            releaseHeld(PacketKind.MOVE_PLAYER);
+            releaseHeld(PacketKind.ENTITY_MOTION);
+            expect();
+
+            call("send", listener, packet("outgoing", 4));
+            expect("send");
+            unsubscribePackets();
+            expect("body:send:14");
+            call("send", listener, packet("outgoing", 4));
+            expect("body:send:4");
+            packetsSubscribed = true;
+            decision = Decision.PASS;
         }
 
         private void verifyCadence() throws Exception {
