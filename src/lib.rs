@@ -12,10 +12,12 @@ mod client_state;
 mod dispatch;
 mod environment;
 mod error;
+mod hooks;
 mod input;
 mod inventory;
 mod mapped;
 mod members;
+mod packets;
 mod player;
 mod session;
 mod timing_hooks;
@@ -25,13 +27,15 @@ pub use actions::Hand;
 pub use client_state::{Attribute, Camera, Effect, GameOptions};
 pub use environment::Environment;
 pub use error::{BridgeError, Result};
+pub use hooks::{Frame, GameTick, Subscription};
 pub use input::Key;
 pub use inventory::{ClickAction, InventorySnapshot, MenuSnapshot, ScreenKind};
 pub use mc_mappings::{Launcher, Loader};
+pub use packets::{PacketDecision, PacketEvent, PacketKind};
 pub use player::{
     Aabb, EntitySnapshot, EquipmentInfo, GameMode, ItemStackInfo, PlayerSnapshot, Rotation, Vec3,
 };
-pub use session::{Bridge, Session, SessionState};
+pub use session::{Bridge, Session, SessionState, UserInfo};
 pub use world::{
     BlockPos, BlockSample, Direction, EntityHandle, Hit, TabEntry, WorldGeneration, WorldInfo,
 };

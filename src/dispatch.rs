@@ -33,6 +33,7 @@ static ACTIVE_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct Dispatcher {
     id: u64,
     closed: AtomicBool,
+    released: AtomicBool,
     task_class: Mutex<Option<Global<JClass<'static>>>>,
 }
 
@@ -41,6 +42,7 @@ impl Default for Dispatcher {
         Self {
             id: NEXT_DISPATCHER_ID.fetch_add(1, Ordering::Relaxed),
             closed: AtomicBool::new(false),
+            released: AtomicBool::new(false),
             task_class: Mutex::new(None),
         }
     }
@@ -51,6 +53,37 @@ impl Dispatcher {
         &self,
         backend: &Arc<Backend>,
         members: &Arc<MemberCache>,
+        operation: impl for<'local> FnOnce(
+            &mut Env<'local>,
+            &MemberCache,
+            &JObject<'local>,
+        ) -> Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        self.run_inner(backend, members, false, operation)
+    }
+
+    pub(crate) fn run_internal<T: Send + 'static>(
+        &self,
+        backend: &Arc<Backend>,
+        members: &Arc<MemberCache>,
+        operation: impl for<'local> FnOnce(
+            &mut Env<'local>,
+            &MemberCache,
+            &JObject<'local>,
+        ) -> Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        self.run_inner(backend, members, true, operation)
+    }
+
+    fn run_inner<T: Send + 'static>(
+        &self,
+        backend: &Arc<Backend>,
+        members: &Arc<MemberCache>,
+        allow_internal: bool,
         operation: impl for<'local> FnOnce(
             &mut Env<'local>,
             &MemberCache,
@@ -74,6 +107,7 @@ impl Dispatcher {
                 let (send, receive) = mpsc::channel();
                 let job = Pending::new(
                     self,
+                    allow_internal,
                     Box::new(move |run| {
                         let result = if run {
                             backend
@@ -184,6 +218,7 @@ impl Dispatcher {
     }
 
     pub(crate) fn release(&self, backend: &Backend) -> Result<()> {
+        self.released.store(true, Ordering::SeqCst);
         let mut slot = self
             .task_class
             .lock()
@@ -209,9 +244,11 @@ impl Dispatcher {
 struct Pending(i64);
 
 impl Pending {
-    fn new(dispatcher: &Dispatcher, job: Job) -> Result<Self> {
+    fn new(dispatcher: &Dispatcher, allow_internal: bool, job: Job) -> Result<Self> {
         let mut jobs = JOBS.lock().unwrap_or_else(|error| error.into_inner());
-        if dispatcher.closed.load(Ordering::SeqCst) {
+        if dispatcher.released.load(Ordering::SeqCst)
+            || (!allow_internal && dispatcher.closed.load(Ordering::SeqCst))
+        {
             return Err(BridgeError::Cancelled);
         }
         if jobs.len() >= QUEUE_LIMIT {

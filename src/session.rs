@@ -1,4 +1,7 @@
 use crate::dispatch::Dispatcher;
+use crate::hooks::SessionHooks;
+use crate::mapped::Mapped;
+use crate::packets::{SessionPackets, release_all_on_disconnect};
 use crate::timing_hooks::TimingHooks;
 use crate::world::WorldCache;
 use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
@@ -23,6 +26,14 @@ pub enum SessionState {
     Disconnecting,
     /// Session resources and the borrowed `jvm-link` connection are closed.
     Disconnected,
+}
+
+/// Signed-in launcher account exposed by [`Session::user`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInfo {
+    pub name: String,
+    /// Java UUID bits in standard high-to-low order.
+    pub uuid: u128,
 }
 
 /// Entry point for borrowing the host JVM and opening a Minecraft [`Session`].
@@ -120,13 +131,60 @@ impl SessionContext {
 
 /// Owned Minecraft session backed by a borrowed `jvm-link` connection.
 pub struct Session {
-    lifecycle: Mutex<Lifecycle>,
-    drained: Condvar,
+    pub(crate) lifecycle: Arc<LifecycleControl>,
     pub(crate) backend: Arc<Backend>,
     context: SessionContext,
-    dispatcher: Arc<Dispatcher>,
+    pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) world_cache: Arc<Mutex<WorldCache>>,
     pub(crate) timing_hooks: Arc<TimingHooks>,
+    pub(crate) hooks: Arc<SessionHooks>,
+    pub(crate) packets: Arc<SessionPackets>,
+}
+
+pub(crate) struct LifecycleControl {
+    lifecycle: Mutex<Lifecycle>,
+    drained: Condvar,
+}
+
+impl LifecycleControl {
+    fn new(resources: InitResources) -> Arc<Self> {
+        Arc::new(Self {
+            lifecycle: Mutex::new(Lifecycle {
+                state: SessionState::Connected,
+                active_threads: Vec::new(),
+                disconnecting: false,
+                resources,
+            }),
+            drained: Condvar::new(),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn fake_for_tests() -> Self {
+        Self {
+            lifecycle: Mutex::new(Lifecycle {
+                state: SessionState::Connected,
+                active_threads: Vec::new(),
+                disconnecting: false,
+                resources: InitResources::default(),
+            }),
+            drained: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn admit(self: &Arc<Self>) -> Result<OperationGuard> {
+        let mut lifecycle = self.lock();
+        if lifecycle.state != SessionState::Connected {
+            return Err(BridgeError::Disconnected);
+        }
+        let thread = std::thread::current().id();
+        lifecycle.active_threads.push(thread);
+        Ok(OperationGuard(self.clone(), thread))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Lifecycle> {
+        self.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 struct Lifecycle {
@@ -194,8 +252,16 @@ impl Session {
         let dispatcher = Arc::new(Dispatcher::default());
         let world_cache = Arc::new(Mutex::new(WorldCache::default()));
         let timing_hooks = Arc::new(TimingHooks::default());
+        let hooks = Arc::new(SessionHooks::default());
+        let arc_backend = Arc::new(backend);
+        let packets = SessionPackets::new(
+            &arc_backend,
+            context.members.as_ref(),
+            &dispatcher,
+            &hooks,
+        );
         if let Some(members) = &context.members {
-            // LIFO release order: timing hooks, dispatcher, world cache, member cache and JVM.
+            // LIFO release order: subscriptions, packets, timing hooks, dispatcher, world cache, member cache and JVM.
             let world_cache = world_cache.clone();
             resources.push(move |backend| {
                 backend.with_env(|_| {
@@ -207,23 +273,26 @@ impl Session {
             });
             let dispatcher = dispatcher.clone();
             resources.push(move |backend| dispatcher.release(backend));
-            let hooks = timing_hooks.clone();
+            let timing = timing_hooks.clone();
             let members = members.clone();
-            resources.push(move |backend| hooks.release(backend, &members));
+            resources.push(move |backend| timing.release(backend, &members));
+            let session_packets = packets.clone();
+            resources.push(move |backend| {
+                session_packets.discard_all(backend);
+                Ok(())
+            });
+            let session_hooks = hooks.clone();
+            resources.push(move |backend| session_hooks.release(backend));
         }
         Ok(Self {
-            backend: Arc::new(backend),
+            backend: arc_backend,
             context,
             dispatcher,
             world_cache,
             timing_hooks,
-            drained: Condvar::new(),
-            lifecycle: Mutex::new(Lifecycle {
-                state: SessionState::Connected,
-                active_threads: Vec::new(),
-                disconnecting: false,
-                resources,
-            }),
+            hooks,
+            packets,
+            lifecycle: LifecycleControl::new(resources),
         })
     }
 
@@ -232,10 +301,28 @@ impl Session {
         &self.context.environment
     }
 
+    /// Reads the signed-in account name and UUID on the game thread (works on any screen).
+    pub fn user(&self) -> Result<UserInfo> {
+        self.with_game_thread(|env, members, client| {
+            let mut game = Mapped { env, members };
+            let user = game.call_object(client, "minecraft.client.get_user")?;
+            let name = game.call_object(&user, "minecraft.user.get_name")?;
+            let uuid = game.call_object(&user, "minecraft.user.get_profile_id")?;
+            Ok(UserInfo {
+                name: game.string(name)?,
+                uuid: crate::player::read_uuid(&mut game, &uuid)?,
+            })
+        })
+    }
+
     /// Selected `mc-mappings` profile for this session.
     #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
     pub(crate) fn selection(&self) -> Option<mc_mappings::Selection<'static>> {
         self.context.members.as_ref().map(|m| m.selection())
+    }
+
+    pub(crate) fn members_arc(&self) -> Option<&Arc<MemberCache>> {
+        self.context.members.as_ref()
     }
 
     /// Current lifecycle state of this session.
@@ -339,6 +426,7 @@ impl Session {
                     });
                 };
                 let (next, wait_result) = self
+                    .lifecycle
                     .drained
                     .wait_timeout(lifecycle, remaining)
                     .unwrap_or_else(|e| e.into_inner());
@@ -353,6 +441,10 @@ impl Session {
                 }
             }
             guard.resources = std::mem::take(&mut lifecycle.resources);
+        }
+
+        if let Some(members) = &self.context.members {
+            release_all_on_disconnect(&self.packets, &self.dispatcher, &self.backend, members)?;
         }
 
         // Release native entry points, then caches/globals while the connection is still open.
@@ -427,24 +519,18 @@ impl Session {
         })
     }
 
-    fn admit(&self) -> Result<OperationGuard<'_>> {
-        let mut lifecycle = self.lock();
-        if lifecycle.state != SessionState::Connected {
-            return Err(BridgeError::Disconnected);
-        }
-        let thread = std::thread::current().id();
-        lifecycle.active_threads.push(thread);
-        Ok(OperationGuard(self, thread))
+    pub(crate) fn admit(&self) -> Result<OperationGuard> {
+        self.lifecycle.admit()
     }
 
     fn lock(&self) -> MutexGuard<'_, Lifecycle> {
-        self.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
+        self.lifecycle.lock()
     }
 }
 
-struct OperationGuard<'a>(&'a Session, ThreadId);
+pub(crate) struct OperationGuard(Arc<LifecycleControl>, ThreadId);
 
-impl Drop for OperationGuard<'_> {
+impl Drop for OperationGuard {
     fn drop(&mut self) {
         let mut lifecycle = self.0.lock();
         if let Some(pos) = lifecycle.active_threads.iter().position(|id| *id == self.1) {
@@ -473,15 +559,17 @@ impl Drop for DisconnectGuard<'_> {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let lifecycle = self.lifecycle.get_mut().unwrap_or_else(|e| e.into_inner());
+        let mut lifecycle = self.lifecycle.lock();
         if lifecycle.state == SessionState::Disconnected {
             return;
         }
         lifecycle.state = SessionState::Disconnecting;
         self.dispatcher.close();
+        let resources = std::mem::take(&mut lifecycle.resources);
+        drop(lifecycle);
         let mut guard = InitGuard {
             backend: &self.backend,
-            resources: std::mem::take(&mut lifecycle.resources),
+            resources,
             armed: true,
         };
         let _ = guard.resources.release_best_effort(guard.backend);
@@ -576,7 +664,7 @@ impl Backend {
         }
     }
 
-    fn close(&self) -> Result<()> {
+    pub(crate) fn close(&self) -> Result<()> {
         match self {
             Self::Jvm(connection) => connection.close().map_err(map_jvm_error),
             #[cfg(test)]
@@ -636,7 +724,7 @@ pub(crate) fn describe_throwable(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{
         Arc, Barrier,
@@ -650,6 +738,10 @@ mod tests {
     }
 
     impl FakeBackend {
+        pub(crate) fn new_for_tests() -> Self {
+            Self::new(Arc::new(Mutex::new(Vec::new())))
+        }
+
         fn new(events: Arc<Mutex<Vec<&'static str>>>) -> Self {
             Self {
                 events,
@@ -690,6 +782,7 @@ mod tests {
         fn check<T: Send + Sync>() {}
         check::<Session>();
         check::<Environment>();
+        check::<UserInfo>();
         check::<BridgeError>();
     }
 

@@ -1,9 +1,14 @@
 use jni::{
     jni_sig, jni_str,
-    objects::JClass,
-    sys::{JNIEnv, jboolean, jclass},
+    objects::{JClass, JObject},
+    sys::{JNIEnv, jboolean, jclass, jobject},
 };
-use mc_bridge::{BlockPos, Bridge, BridgeError, Direction, GameOptions, Hand, Hit, Key, Vec3};
+use mc_bridge::{
+    BlockPos, Bridge, BridgeError, Direction, Frame, GameOptions, GameTick, Hand, Hit, Key,
+    PacketDecision, PacketEvent, PacketKind, Rotation, SessionState, UserInfo, Vec3,
+};
+use std::sync::{Arc, Barrier, Mutex, atomic::{AtomicUsize, Ordering}};
+use std::time::Duration;
 
 /// # Safety
 /// Called by the dedicated Java 21 fixture with its JVM alive.
@@ -15,6 +20,16 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkActions(
 ) -> jboolean {
     std::panic::catch_unwind(|| {
         let session = unsafe { Bridge::connect() }.expect("connect actions fixture");
+
+        let expected_uuid = ((0x0123456789abcdef_i64 as u64 as u128) << 64)
+            | ((-0x0123456789abcdef_i64) as u64 as u128);
+        assert_eq!(
+            session.user().unwrap(),
+            UserInfo {
+                name: "AccountUser".to_owned(),
+                uuid: expected_uuid,
+            }
+        );
 
         session.set_key(Key::Attack, true).unwrap();
         assert!(session.input().unwrap().contains(&(Key::Attack, true)));
@@ -121,6 +136,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkActions(
             assert_eq!(session.item_cooldown().unwrap(), None);
         }
         session.disconnect().unwrap();
+        assert!(matches!(session.user(), Err(BridgeError::Disconnected)));
     })
     .is_ok()
 }
@@ -170,6 +186,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkTiming(
             }
         );
         session.disconnect().unwrap();
+        assert!(matches!(session.user(), Err(BridgeError::Disconnected)));
         assert_eq!(advance(1), 10.0);
         assert_eq!(other.camera().unwrap().unwrap().fov_degrees, 82.5);
         other.disconnect().unwrap();
@@ -179,6 +196,721 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkTiming(
         title_session.set_tick_scale(2.0).unwrap();
         assert_eq!(advance(0), 40.0);
         title_session.disconnect().unwrap();
+        connection.close().unwrap();
+    })
+    .is_ok()
+}
+
+/// # Safety
+/// Called from a non-game thread with the fixture's game `ExecutorService` and `Minecraft` class.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
+    _: *mut JNIEnv,
+    _: jclass,
+    executor: jobject,
+    client: jclass,
+) -> jboolean {
+    std::panic::catch_unwind(|| {
+        let connection = Arc::new(unsafe { jvm_link::Connection::connect_existing() }.unwrap());
+        let (client_global, executor_global) = connection
+            .with_env(|env| {
+                let c = unsafe { JClass::from_raw(env, client) };
+                let e = unsafe { JObject::from_raw(env, executor) };
+                let cg = env.new_global_ref(&c)?;
+                let eg = env.new_global_ref(&e)?;
+                let _ = c.into_raw();
+                let _ = e.into_raw();
+                Ok((cg, eg))
+            })
+            .unwrap();
+
+        let session = Arc::new(unsafe { Bridge::connect() }.unwrap());
+        let call_stage = |stage: i32| {
+            connection
+                .with_env(|env| {
+                    let cls = env.new_local_ref(&client_global)?;
+                    let cls = env.cast_local::<JClass>(cls)?;
+                    let exec = env.new_local_ref(&executor_global)?;
+                    env.call_static_method(
+                        &cls,
+                        jni_str!("runSubscriptionStage"),
+                        jni_sig!("(Ljava/util/concurrent/ExecutorService;I)V"),
+                        &[(&exec).into(), stage.into()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let take_trace = |sess: &mc_bridge::Session| -> String {
+            let conn = connection.clone();
+            let cg = env_global_clone(&connection, &client_global);
+            sess.run_on_game_thread(move || {
+                conn.with_env(|env| {
+                    let cls = env.new_local_ref(&cg)?;
+                    let cls = env.cast_local::<JClass>(cls)?;
+                    let s = env
+                        .call_static_method(
+                            &cls,
+                            jni_str!("takeHookTrace"),
+                            jni_sig!("()Ljava/lang/String;"),
+                            &[],
+                        )?
+                        .l()?;
+                    let s = env.cast_local::<jni::objects::JString>(s)?;
+                    Ok(s.try_to_string(env)?)
+                })
+                .unwrap()
+            })
+            .unwrap()
+        };
+
+        // 1. Out of world vs in-world + riding + order + Frame partial_tick preservation.
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev1 = events.clone();
+        let pre_sub = session
+            .subscribe_pre_tick(move || ev1.lock().unwrap().push("pre".to_owned()))
+            .unwrap();
+        let ev2 = events.clone();
+        let tick_sub = session
+            .subscribe_ticks(move |t: GameTick| ev2.lock().unwrap().push(format!("tick:{}", t.index)))
+            .unwrap();
+        let ev3 = events.clone();
+        let frame_sub = session
+            .subscribe_frames(move |f: Frame| {
+                assert!((0.0..1.0).contains(&f.partial_tick));
+                ev3.lock().unwrap().push(format!("frame:{:.3}", f.partial_tick));
+            })
+            .unwrap();
+
+        // Title screen (stage 0): only tick fires; pre_tick and frame do not.
+        call_stage(0);
+        assert_eq!(take_trace(&session), "tick");
+        assert_eq!(*events.lock().unwrap(), vec!["tick:0"]);
+        events.lock().unwrap().clear();
+
+        // In world (stage 1): pre -> tick -> frame (and local partial_tick preserved despite clobber).
+        call_stage(1);
+        assert_eq!(take_trace(&session), "sendPosition,tick");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["pre", "tick:1", "frame:0.625"]
+        );
+        events.lock().unwrap().clear();
+
+        // Riding (stage 2): pre_tick skipped, tick + frame fire.
+        call_stage(2);
+        assert_eq!(take_trace(&session), "tick");
+        assert_eq!(*events.lock().unwrap(), vec!["tick:2", "frame:0.875"]);
+        events.lock().unwrap().clear();
+
+        // 2. Composition with TimingHooks (set_tick_scale + camera on same Minecraft & GameRenderer).
+        session.set_tick_scale(2.0).unwrap();
+        assert_eq!(session.camera().unwrap().unwrap().fov_degrees, 90.0);
+        call_stage(1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["pre", "tick:3", "frame:0.625"]
+        );
+        events.lock().unwrap().clear();
+
+        // 3. Callback panic is caught without crossing JNI and reported via take_error().
+        let panic_sub = session
+            .subscribe_ticks(|_| panic!("boom inside tick callback"))
+            .unwrap();
+        call_stage(0);
+        assert_eq!(*events.lock().unwrap(), vec!["tick:4"]);
+        events.lock().unwrap().clear();
+        let err = panic_sub
+            .take_error()
+            .expect("panic must be reported to subscription");
+        assert!(err.to_string().contains("boom inside tick callback"));
+        assert!(panic_sub.take_error().is_none());
+        panic_sub.unsubscribe().unwrap();
+
+        // 4. Unsubscribe stops callbacks immediately, including self-unsubscribe inside callback.
+        let self_sub_holder: Arc<Mutex<Option<mc_bridge::Subscription>>> =
+            Arc::new(Mutex::new(None));
+        let holder_cb = self_sub_holder.clone();
+        let self_count = Arc::new(AtomicUsize::new(0));
+        let self_count_cb = self_count.clone();
+        *self_sub_holder.lock().unwrap() = Some(
+            session
+                .subscribe_ticks(move |_| {
+                    self_count_cb.fetch_add(1, Ordering::SeqCst);
+                    if let Some(sub) = holder_cb.lock().unwrap().as_ref() {
+                        sub.unsubscribe().unwrap();
+                    }
+                })
+                .unwrap(),
+        );
+        call_stage(0);
+        call_stage(0);
+        assert_eq!(self_count.load(Ordering::SeqCst), 1);
+        assert!(!self_sub_holder.lock().unwrap().as_ref().unwrap().is_active());
+        drop(self_sub_holder);
+
+        pre_sub.unsubscribe().unwrap();
+        frame_sub.unsubscribe().unwrap();
+        events.lock().unwrap().clear();
+        call_stage(1);
+        assert_eq!(*events.lock().unwrap(), vec!["tick:7"]);
+        events.lock().unwrap().clear();
+        tick_sub.unsubscribe().unwrap();
+        call_stage(1);
+        assert!(events.lock().unwrap().is_empty());
+
+        let drop_count = Arc::new(AtomicUsize::new(0));
+        let drop_count_cb = drop_count.clone();
+        let drop_sub = session
+            .subscribe_ticks(move |_| {
+                drop_count_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        call_stage(0);
+        assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+        drop(drop_sub);
+        call_stage(0);
+        assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+
+        // 5. Cadence: 20 ± 1 ticks/s at scale 1 (50ms period on game executor).
+        let cadence_count = Arc::new(AtomicUsize::new(0));
+        let cadence_cb = cadence_count.clone();
+        let cadence_sub = session
+            .subscribe_ticks(move |_| {
+                cadence_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        session.set_tick_scale(1.0).unwrap();
+        for _ in 0..20 {
+            call_stage(0);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let observed = cadence_count.load(Ordering::SeqCst);
+        assert!((19..=21).contains(&observed), "got {observed} ticks");
+        cadence_sub.unsubscribe().unwrap();
+
+        // 6. Re-entrant disconnect inside callback returns busy, stops further callbacks, retries cleanly.
+        let s_reentrant = session.clone();
+        let reentrant_seen = Arc::new(AtomicUsize::new(0));
+        let reentrant_seen_cb = reentrant_seen.clone();
+        let frame_after = Arc::new(AtomicUsize::new(0));
+        let frame_after_cb = frame_after.clone();
+        let _reentrant_tick = session
+            .subscribe_ticks(move |_| {
+                reentrant_seen_cb.fetch_add(1, Ordering::SeqCst);
+                let err = s_reentrant.disconnect().unwrap_err();
+                assert!(matches!(err, BridgeError::Jvm { .. }));
+                assert_eq!(s_reentrant.state(), SessionState::Disconnecting);
+            })
+            .unwrap();
+        let _reentrant_frame = session
+            .subscribe_frames(move |_| {
+                frame_after_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        call_stage(1);
+        assert_eq!(reentrant_seen.load(Ordering::SeqCst), 1);
+        assert_eq!(frame_after.load(Ordering::SeqCst), 0);
+        session.disconnect().unwrap();
+        assert!(matches!(session.user(), Err(BridgeError::Disconnected)));
+        assert_eq!(session.state(), SessionState::Disconnected);
+
+        // 7. Reconnect reinstalls cleanly; foreign-thread disconnect drains running callback safely.
+        let session2 = Arc::new(unsafe { Bridge::connect() }.unwrap());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let entered_cb = entered.clone();
+        let release_cb = release.clone();
+        let finished = Arc::new(AtomicUsize::new(0));
+        let finished_cb = finished.clone();
+        let _drain_sub = session2
+            .subscribe_ticks(move |_| {
+                entered_cb.wait();
+                release_cb.wait();
+                finished_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        let conn_bg = connection.clone();
+        let cg_bg = env_global_clone(&connection, &client_global);
+        let eg_bg = env_global_obj_clone(&connection, &executor_global);
+        let tick_handle = std::thread::spawn(move || {
+            conn_bg
+                .with_env(|env| {
+                    let cls = env.new_local_ref(&cg_bg)?;
+                    let cls = env.cast_local::<JClass>(cls)?;
+                    let exec = env.new_local_ref(&eg_bg)?;
+                    env.call_static_method(
+                        &cls,
+                        jni_str!("runSubscriptionStage"),
+                        jni_sig!("(Ljava/util/concurrent/ExecutorService;I)V"),
+                        &[(&exec).into(), 0i32.into()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        entered.wait();
+        let s2_disc = session2.clone();
+        let disc_handle = std::thread::spawn(move || {
+            s2_disc.disconnect().unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(finished.load(Ordering::SeqCst), 0);
+        release.wait();
+        tick_handle.join().unwrap();
+        disc_handle.join().unwrap();
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+        assert_eq!(session2.state(), SessionState::Disconnected);
+
+        // 8. Reconnect one more time after foreign-thread disconnect and confirm hooks still work.
+        let session3 = unsafe { Bridge::connect() }.unwrap();
+        let count3 = Arc::new(AtomicUsize::new(0));
+        let count3_cb = count3.clone();
+        let sub3 = session3
+            .subscribe_ticks(move |_| {
+                count3_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        call_stage(0);
+        assert_eq!(count3.load(Ordering::SeqCst), 1);
+        sub3.unsubscribe().unwrap();
+        session3.disconnect().unwrap();
+
+        drop(client_global);
+        drop(executor_global);
+        connection.close().unwrap();
+    })
+    .is_ok()
+}
+
+fn env_global_clone(
+    connection: &jvm_link::Connection,
+    global: &jni::refs::Global<JClass<'static>>,
+) -> jni::refs::Global<JClass<'static>> {
+    connection
+        .with_env(|env| {
+            let local = env.new_local_ref(global)?;
+            Ok(env.new_global_ref(&local)?)
+        })
+        .unwrap()
+}
+
+fn env_global_obj_clone(
+    connection: &jvm_link::Connection,
+    global: &jni::refs::Global<JObject<'static>>,
+) -> jni::refs::Global<JObject<'static>> {
+    connection
+        .with_env(|env| {
+            let local = env.new_local_ref(global)?;
+            Ok(env.new_global_ref(&local)?)
+        })
+        .unwrap()
+}
+
+/// # Safety
+/// Called from a non-game thread with the fixture's game `ExecutorService`, `Minecraft` class, and version.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_PlayerFixture_checkPackets(
+    raw_env: *mut JNIEnv,
+    _: jclass,
+    executor: jobject,
+    client: jclass,
+    version: jni::sys::jstring,
+) -> jboolean {
+    std::panic::catch_unwind(|| {
+        let legacy = crate::jstring_to_rust(raw_env, version) == "1.21";
+        let connection = Arc::new(unsafe { jvm_link::Connection::connect_existing() }.unwrap());
+        let (client_global, executor_global) = connection
+            .with_env(|env| {
+                let c = unsafe { JClass::from_raw(env, client) };
+                let e = unsafe { JObject::from_raw(env, executor) };
+                let cg = env.new_global_ref(&c)?;
+                let eg = env.new_global_ref(&e)?;
+                let _ = c.into_raw();
+                let _ = e.into_raw();
+                Ok((cg, eg))
+            })
+            .unwrap();
+
+        let call_pkt = |stage: i32| {
+            connection
+                .with_env(|env| {
+                    let cls = env.new_local_ref(&client_global)?;
+                    let cls = env.cast_local::<JClass>(cls)?;
+                    let exec = env.new_local_ref(&executor_global)?;
+                    env.call_static_method(
+                        &cls,
+                        jni_str!("runPacketStage"),
+                        jni_sig!("(Ljava/util/concurrent/ExecutorService;IZ)V"),
+                        &[(&exec).into(), stage.into(), legacy.into()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let take_trace = |sess: &mc_bridge::Session| -> String {
+            let conn = connection.clone();
+            let cg = env_global_clone(&connection, &client_global);
+            sess.run_on_game_thread(move || {
+                conn.with_env(|env| {
+                    let cls = env.new_local_ref(&cg)?;
+                    let cls = env.cast_local::<JClass>(cls)?;
+                    let s = env
+                        .call_static_method(
+                            &cls,
+                            jni_str!("takeHookTrace"),
+                            jni_sig!("()Ljava/lang/String;"),
+                            &[],
+                        )?
+                        .l()?;
+                    let s = env.cast_local::<jni::objects::JString>(s)?;
+                    Ok(s.try_to_string(env)?)
+                })
+                .unwrap()
+            })
+            .unwrap()
+        };
+
+        let session = unsafe { Bridge::connect() }.unwrap();
+        assert!(matches!(
+            session.subscribe_packets(&[], |_| PacketDecision::Pass),
+            Err(BridgeError::InvalidArgument { argument: "kinds", .. })
+        ));
+
+        call_pkt(0);
+
+        let seen = Arc::new(Mutex::new(Vec::<PacketEvent>::new()));
+        let seen_cb = seen.clone();
+        let mode = Arc::new(Mutex::new(PacketDecision::Pass));
+        let mode_cb = mode.clone();
+        let mutate_invalid = Arc::new(Mutex::new(false));
+        let mutate_invalid_cb = mutate_invalid.clone();
+        let zero_motion = Arc::new(Mutex::new(true));
+        let zero_motion_cb = zero_motion.clone();
+        let add_outgoing = Arc::new(Mutex::new(10.0_f64));
+        let add_outgoing_cb = add_outgoing.clone();
+
+        let sub = session
+            .subscribe_packets(
+                &[
+                    PacketKind::EntityMotion,
+                    PacketKind::EntityPosition,
+                    PacketKind::MovePlayer,
+                ],
+                move |event| {
+                    seen_cb.lock().unwrap().push(event.clone());
+                    if *mutate_invalid_cb.lock().unwrap() {
+                        match event {
+                            PacketEvent::EntityMotion { velocity, .. } => velocity.x = f64::NAN,
+                            PacketEvent::MovePlayer {
+                                rotation, position, ..
+                            } => {
+                                if let Some(p) = position {
+                                    p.x = f64::INFINITY;
+                                }
+                                if let Some(r) = rotation {
+                                    r.yaw = f32::NAN;
+                                }
+                            }
+                            PacketEvent::EntityPosition { .. } => {}
+                        }
+                        return PacketDecision::Hold;
+                    }
+                    match event {
+                        PacketEvent::EntityMotion { velocity, .. } => {
+                            if *zero_motion_cb.lock().unwrap() {
+                                *velocity = Vec3 {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: 0.0,
+                                };
+                            }
+                        }
+                        PacketEvent::MovePlayer {
+                            position,
+                            rotation,
+                            on_ground,
+                        } => {
+                            if let Some(pos) = position {
+                                pos.x += *add_outgoing_cb.lock().unwrap();
+                            }
+                            if let Some(rot) = rotation {
+                                rot.yaw += 5.0;
+                            }
+                            *on_ground = !*on_ground;
+                        }
+                        PacketEvent::EntityPosition { .. } => {}
+                    }
+                    *mode_cb.lock().unwrap()
+                },
+            )
+            .unwrap();
+
+        // 1. EntityMotion velocity replaced with zero -> body receives 0,0,0.
+        call_pkt(1);
+        assert_eq!(take_trace(&session), "body:motion:58:0.0,0.0,0.0");
+
+        // 2. EntityPosition: Teleport (with 1.21.11 Relative), Move (VecDeltaCodec + versioned rot), 1.21.11 Sync.
+        call_pkt(2);
+        call_pkt(3);
+        call_pkt(4);
+        let expected_tp_pos = if legacy {
+            Vec3 {
+                x: 12.0,
+                y: 65.0,
+                z: -4.0,
+            }
+        } else {
+            Vec3 {
+                x: 16.0,
+                y: 65.0,
+                z: -4.0,
+            }
+        };
+        let expected_move_rot = if legacy {
+            Rotation {
+                yaw: 90.0,
+                pitch: -90.0,
+            }
+        } else {
+            Rotation {
+                yaw: 135.5,
+                pitch: -45.25,
+            }
+        };
+        {
+            let events = seen.lock().unwrap();
+            assert_eq!(
+                events[1],
+                PacketEvent::EntityPosition {
+                    entity_id: 58,
+                    position: expected_tp_pos,
+                    rotation: Rotation {
+                        yaw: 90.0,
+                        pitch: -45.0
+                    },
+                    on_ground: true,
+                    teleport: true,
+                }
+            );
+            assert_eq!(
+                events[2],
+                PacketEvent::EntityPosition {
+                    entity_id: 58,
+                    position: Vec3 {
+                        x: 11.0,
+                        y: 19.5,
+                        z: 32.0
+                    },
+                    rotation: expected_move_rot,
+                    on_ground: false,
+                    teleport: false,
+                }
+            );
+            if !legacy {
+                assert_eq!(
+                    events[3],
+                    PacketEvent::EntityPosition {
+                        entity_id: 58,
+                        position: Vec3 {
+                            x: 1.0,
+                            y: 2.0,
+                            z: 3.0
+                        },
+                        rotation: Rotation {
+                            yaw: 45.0,
+                            pitch: 15.0
+                        },
+                        on_ground: true,
+                        teleport: true,
+                    }
+                );
+            }
+        }
+        let expected_body = if legacy {
+            "body:teleport:58,body:move:false"
+        } else {
+            "body:teleport:58,body:move:false,body:sync:58"
+        };
+        assert_eq!(take_trace(&session), expected_body);
+        seen.lock().unwrap().clear();
+
+        // 3. Outgoing MovePlayer: filters out non-MovePlayer & inactive listener; mutates present fields & preserves absent parts.
+        call_pkt(5);
+        call_pkt(6);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                PacketEvent::MovePlayer {
+                    position: Some(Vec3 {
+                        x: 2.0,
+                        y: 64.0,
+                        z: 3.0
+                    }),
+                    rotation: Some(Rotation {
+                        yaw: 15.0,
+                        pitch: 30.0
+                    }),
+                    on_ground: false,
+                },
+                PacketEvent::MovePlayer {
+                    position: Some(Vec3 {
+                        x: 7.0,
+                        y: 0.0,
+                        z: 0.0
+                    }),
+                    rotation: None,
+                    on_ground: false,
+                },
+                PacketEvent::MovePlayer {
+                    position: None,
+                    rotation: Some(Rotation {
+                        yaw: 45.0,
+                        pitch: 10.0
+                    }),
+                    on_ground: true,
+                },
+            ]
+        );
+        // Note: mp.x == 12.0 triggers nested send(7.0) which is also intercepted -> 17.0!
+        assert_eq!(
+            take_trace(&session),
+            "body:send:other,body:send:9:0:false,body:send:12:20:true,body:send:17:0:true,body:send:99:50:false"
+        );
+        seen.lock().unwrap().clear();
+
+        // 4. Drop decision suppresses delivery.
+        *mode.lock().unwrap() = PacketDecision::Drop;
+        call_pkt(8);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(take_trace(&session), "");
+        seen.lock().unwrap().clear();
+
+        // 5. Invalid non-finite mutation: passes unchanged, overrides Hold, reports error to subscription.
+        *mutate_invalid.lock().unwrap() = true;
+        call_pkt(1);
+        call_pkt(5);
+        assert_eq!(
+            take_trace(&session),
+            "body:motion:58:3.0,1.0,-2.0,body:send:other,body:send:9:0:false,body:send:2:15:false"
+        );
+        assert!(matches!(
+            sub.take_error(),
+            Some(BridgeError::InvalidArgument {
+                argument: "velocity",
+                ..
+            })
+        ));
+        assert!(matches!(
+            sub.take_error(),
+            Some(BridgeError::InvalidArgument { .. })
+        ));
+        assert!(sub.take_error().is_none());
+        *mutate_invalid.lock().unwrap() = false;
+        seen.lock().unwrap().clear();
+
+        // 6. Hold & selective release_held in arrival order with one-use bypass (nested send still intercepted).
+        *mode.lock().unwrap() = PacketDecision::Hold;
+        call_pkt(1);
+        call_pkt(5);
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "body:send:other,body:send:9:0:false");
+        seen.lock().unwrap().clear();
+
+        *mode.lock().unwrap() = PacketDecision::Pass;
+        session.release_held(PacketKind::MovePlayer).unwrap();
+        // Released 12.0 triggers nested send(7.0 -> 17.0), then released 14.0!
+        assert_eq!(
+            take_trace(&session),
+            "body:send:12:20:true,body:send:17:0:true,body:send:14:0:true"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1); // Only the nested send!
+        seen.lock().unwrap().clear();
+
+        // EntityMotion was still held until release_held(EntityMotion).
+        session.release_held(PacketKind::EntityMotion).unwrap();
+        assert_eq!(take_trace(&session), "body:motion:58:0.0,0.0,0.0");
+        assert!(seen.lock().unwrap().is_empty());
+
+        // 7. Off-game-thread incoming packet passes through hook transparently, then intercepted on game thread.
+        connection
+            .with_env(|env| {
+                let cls = env.new_local_ref(&client_global)?;
+                let cls = env.cast_local::<JClass>(cls)?;
+                env.call_static_method(
+                    &cls,
+                    jni_str!("packetOffThreadMotion"),
+                    jni_sig!("()V"),
+                    &[],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Drain executor once so the dispatched motion runs on game thread.
+        call_pkt(2);
+        assert_eq!(take_trace(&session), "body:motion:58:0.0,0.0,0.0,body:teleport:58");
+        seen.lock().unwrap().clear();
+
+        // 8. Simulated server disconnect discards held packets.
+        *mode.lock().unwrap() = PacketDecision::Hold;
+        call_pkt(1);
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "");
+        call_pkt(9); // New ClientPacketListener
+        *mode.lock().unwrap() = PacketDecision::Pass;
+        session.release_held(PacketKind::MovePlayer).unwrap();
+        session.release_held(PacketKind::EntityMotion).unwrap();
+        assert_eq!(take_trace(&session), "");
+
+        // 9. Unsubscribe releases held packets for that kind and stops future callbacks.
+        *mode.lock().unwrap() = PacketDecision::Hold;
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "");
+        seen.lock().unwrap().clear();
+        sub.unsubscribe().unwrap();
+        assert_eq!(take_trace(&session), "body:send:14:0:true");
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "body:send:4:0:false");
+        assert!(seen.lock().unwrap().is_empty());
+
+        // 10. Session::disconnect() releases any remaining held packets and restores hooks.
+        let sub2 = session
+            .subscribe_packets(&[PacketKind::MovePlayer], |_| PacketDecision::Hold)
+            .unwrap();
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "");
+        session.disconnect().unwrap();
+        assert!(matches!(session.user(), Err(BridgeError::Disconnected)));
+        // Held packet was delivered on disconnect and method restored.
+        drop(sub2);
+        connection
+            .with_env(|env| {
+                let cls = env.new_local_ref(&client_global)?;
+                let cls = env.cast_local::<JClass>(cls)?;
+                let exec = env.new_local_ref(&executor_global)?;
+                env.call_static_method(
+                    &cls,
+                    jni_str!("runPacketStage"),
+                    jni_sig!("(Ljava/util/concurrent/ExecutorService;IZ)V"),
+                    &[(&exec).into(), 7i32.into(), legacy.into()],
+                )?;
+                let s = env
+                    .call_static_method(
+                        &cls,
+                        jni_str!("takeHookTraceOn"),
+                        jni_sig!("(Ljava/util/concurrent/ExecutorService;)Ljava/lang/String;"),
+                        &[(&exec).into()],
+                    )?
+                    .l()?;
+                let s = env.cast_local::<jni::objects::JString>(s)?;
+                let trace = s.try_to_string(env)?;
+                assert_eq!(trace, "body:send:4:0:false,body:send:4:0:false");
+                Ok(())
+            })
+            .unwrap();
+
+        drop(client_global);
+        drop(executor_global);
         connection.close().unwrap();
     })
     .is_ok()

@@ -1024,7 +1024,6 @@ impl MemberCache {
     }
 
     /// Calls `minecraft.move_entity_packet.get_y_rot` (`byte` in 1.21, `float` in 1.21.11) as degrees `f32`.
-    #[allow(dead_code)] // Used by packet hooks and technical host tests.
     pub(crate) fn call_move_entity_packet_y_rot(
         &self,
         env: &mut Env<'_>,
@@ -1034,7 +1033,6 @@ impl MemberCache {
     }
 
     /// Calls `minecraft.move_entity_packet.get_x_rot` (`byte` in 1.21, `float` in 1.21.11) as degrees `f32`.
-    #[allow(dead_code)] // Used by packet hooks and technical host tests.
     pub(crate) fn call_move_entity_packet_x_rot(
         &self,
         env: &mut Env<'_>,

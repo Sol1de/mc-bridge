@@ -18,6 +18,9 @@ mod environment;
 #[path = "../../../src/error.rs"]
 mod error;
 #[allow(dead_code)]
+#[path = "../../../src/hooks.rs"]
+mod hooks;
+#[allow(dead_code)]
 #[path = "../../../src/input.rs"]
 mod input;
 #[allow(dead_code)]
@@ -25,6 +28,9 @@ mod input;
 mod mapped;
 #[path = "../../../src/members.rs"]
 mod members;
+#[allow(dead_code)]
+#[path = "../../../src/packets.rs"]
+mod packets;
 #[allow(dead_code)]
 #[path = "../../../src/player.rs"]
 mod player;

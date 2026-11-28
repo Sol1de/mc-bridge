@@ -1,26 +1,18 @@
 use crate::{
     BridgeError, Result,
-    environment::{fsig, jstr, load_class, map_local_jni_error, msig},
+    environment::{fsig, jstr, map_local_jni_error, msig},
+    hooks::{HookKey, acquire_timing_binding, bootstrap_class, release_timing_binding},
     members::MemberCache,
-    session::{Backend, describe_throwable, map_jvm_error},
+    session::{Backend, describe_throwable},
 };
-use jvm_link::{
-    JvmtiCapabilities, JvmtiSession,
-    jni::{
-        Env,
-        objects::{JByteArray, JClass, JClassLoader, JObject, JThrowable},
-    },
+use jvm_link::jni::{
+    Env,
+    objects::{JClass, JObject, JThrowable},
 };
-use std::{
-    ffi::CStr,
-    sync::{Arc, Mutex},
-    thread,
-};
+use std::{ffi::CStr, sync::Mutex};
 
 const STATE: &CStr = c"java/lang/McBridgeTiming";
-const TRANSFORM: &CStr = c"jdk/internal/org/objectweb/asm/commons/TimingTransform";
-const EXIT: &CStr = c"jdk/internal/org/objectweb/asm/commons/TimingTransform$Exit";
-static INSTALLATION: Mutex<()> = Mutex::new(());
+static TIMING_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
 pub(crate) enum TimingHook {
@@ -33,6 +25,13 @@ impl TimingHook {
         match self {
             Self::Tick => "minecraft.client.tick",
             Self::Fov => "minecraft.game_renderer.get_fov",
+        }
+    }
+
+    fn hook_key(self) -> HookKey {
+        match self {
+            Self::Tick => HookKey::TimingTick,
+            Self::Fov => HookKey::TimingFov,
         }
     }
 }
@@ -76,7 +75,7 @@ impl TimingHooks {
         members: &MemberCache,
         hook: TimingHook,
     ) -> Result<JObject<'local>> {
-        let _installation = INSTALLATION
+        let _timing = TIMING_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut owned = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -107,35 +106,24 @@ impl TimingHooks {
 
         let state = state_for(env, &state_class, &owner, c"add")?;
         let result = (|| {
-            let mut jvmti = open_jvmti(backend)?;
-            let transform =
-                bootstrap_class(env, TRANSFORM, include_bytes!("TimingTransform.class"))?;
-            bootstrap_class(env, EXIT, include_bytes!("TimingTransform$Exit.class"))?;
             let (level_name, level_desc) = match hook {
                 TimingHook::Tick => configure_tick(env, members, &state)?,
-                TimingHook::Fov => (JObject::null(), JObject::null()),
+                TimingHook::Fov => (String::new(), String::new()),
             };
-            let name = env
-                .new_string(method.runtime_name)
-                .map_err(|error| map_local_jni_error(env, error))?;
-            let descriptor = env
-                .new_string(&method.descriptor)
-                .map_err(|error| map_local_jni_error(env, error))?;
-            let original = capture(&mut jvmti, &owner, method.owner)?;
-            let replacement = (|| {
-                let bytes = env.byte_array_from_slice(&original)?;
-                let output = env.call_static_method(
-                    &transform, jstr(c"rewrite"),
-                    msig("([BLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)[B").method_signature(),
-                    &[(&bytes).into(), (&name).into(), (&descriptor).into(), (&level_name).into(), (&level_desc).into()],
-                )?.l()?;
-                let output = env.cast_local::<JByteArray>(output)?;
-                env.convert_byte_array(&output)
-            })().map_err(|error| map_local_jni_error(env, error))?;
-            replace(&mut jvmti, &owner, method.owner, original, replacement)?;
+            acquire_timing_binding(
+                backend,
+                env,
+                &owner,
+                method.owner,
+                hook.hook_key(),
+                method.runtime_name,
+                &method.descriptor,
+                &level_name,
+                &level_desc,
+            )?;
             change_owners(env, &state, 1)?;
             *owned = true;
-            jvmti.close().map_err(map_jvm_error)
+            Ok(())
         })();
         if result.is_err() && !*owned {
             remove_state(env, &state_class, &owner)?;
@@ -144,7 +132,7 @@ impl TimingHooks {
     }
 
     pub(crate) fn release(&self, backend: &Backend, members: &MemberCache) -> Result<()> {
-        let _installation = INSTALLATION
+        let _timing = TIMING_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut owned = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -174,11 +162,7 @@ impl TimingHooks {
                             &[],
                         )
                         .map_err(|error| map_local_jni_error(env, error))?;
-                        let mut jvmti = open_jvmti(backend)?;
-                        jvmti
-                            .retransform_classes(&[&owner])
-                            .map_err(map_jvm_error)?;
-                        jvmti.close().map_err(map_jvm_error)?;
+                        release_timing_binding(backend, env, &owner, hook.hook_key())?;
                         remove_state(env, &state_class, &owner)?;
                     } else {
                         change_owners(env, &state, -1)?;
@@ -191,11 +175,11 @@ impl TimingHooks {
     }
 }
 
-fn configure_tick<'local>(
-    env: &mut Env<'local>,
+fn configure_tick(
+    env: &mut Env<'_>,
     members: &MemberCache,
-    state: &JObject<'local>,
-) -> Result<(JObject<'local>, JObject<'local>)> {
+    state: &JObject<'_>,
+) -> Result<(String, String)> {
     let selection = members.selection();
     let method_name = |symbol: &str| {
         selection
@@ -223,34 +207,14 @@ fn configure_tick<'local>(
         let read_rate = env.new_string(read_rate)?;
         let write_rate = env.new_string(write_rate)?;
         env.call_method(
-            state, jstr(c"configureTick"),
+            state,
+            jstr(c"configureTick"),
             msig("(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;)V").method_signature(),
             &[(&level).into(), (&getter).into(), (&manager).into(), (&read_rate).into(), (&write_rate).into()],
         )?;
-        Ok((env.new_string(level_field.runtime_name)?.into(), env.new_string(&level_field.descriptor)?.into()))
-    })().map_err(|error| map_local_jni_error(env, error))
-}
-
-fn bootstrap_class<'local>(
-    env: &mut Env<'local>,
-    name: &'static CStr,
-    bytes: &[u8],
-) -> Result<JClass<'local>> {
-    let class = match load_class(
-        env,
-        &JObject::null(),
-        name.to_str().expect("ASCII class name"),
-    ) {
-        Ok(class) => return Ok(class),
-        Err(jvm_link::Error::Operation(error)) => map_local_jni_error(env, error),
-        Err(error) => map_jvm_error(error),
-    };
-    match class {
-        BridgeError::Java { ref class, .. } if class == "java.lang.ClassNotFoundException" => {}
-        error => return Err(error),
-    }
-    env.define_class(Some(jstr(name)), JClassLoader::null(), bytes)
-        .map_err(|error| map_local_jni_error(env, error))
+        Ok((level_field.runtime_name.to_owned(), level_field.descriptor.clone()))
+    })()
+    .map_err(|error| map_local_jni_error(env, error))
 }
 
 fn state_for<'local>(
@@ -295,82 +259,4 @@ fn change_owners(env: &mut Env<'_>, state: &JObject<'_>, delta: i32) -> Result<(
         (count + delta).into(),
     )
     .map_err(|error| map_local_jni_error(env, error))
-}
-
-fn open_jvmti(backend: &Backend) -> Result<JvmtiSession<'_>> {
-    let mut session = backend.jvmti_session()?;
-    let mut caps = JvmtiCapabilities::default();
-    caps.set_can_retransform_classes(true);
-    session.open(&caps).map_err(map_jvm_error)?;
-    Ok(session)
-}
-
-// Only the initiating thread explicitly retransforms this one class. Initial loads and
-// retransforms initiated on other threads must never receive this class's replacement.
-fn capture(session: &mut JvmtiSession<'_>, class: &JClass<'_>, name: &str) -> Result<Vec<u8>> {
-    let name = name.as_bytes().to_owned();
-    let caller = thread::current().id();
-    let original = Arc::new(Mutex::new(None));
-    let captured = original.clone();
-    session
-        .enable_class_file_load_hook(move |event| {
-            if event.redefining
-                && caller == thread::current().id()
-                && event.name.is_none_or(|value| value.to_bytes() == name)
-            {
-                let bytes = event.bytes.to_vec();
-                *captured.lock().unwrap() = Some(bytes.clone());
-                // A byte-identical replacement makes HotSpot cache the retransformation
-                // baseline instead of recreating a different constant pool on each pass.
-                return Some(bytes);
-            }
-            None
-        })
-        .map_err(map_jvm_error)?;
-    let result = session.retransform_classes(&[class]).map_err(map_jvm_error);
-    session
-        .disable_class_file_load_hook()
-        .map_err(map_jvm_error)?;
-    result?;
-    original
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| BridgeError::Jvm {
-            message: "JVMTI did not supply the timing hook class".into(),
-        })
-}
-
-fn replace(
-    session: &mut JvmtiSession<'_>,
-    class: &JClass<'_>,
-    name: &str,
-    original: Vec<u8>,
-    replacement: Vec<u8>,
-) -> Result<()> {
-    let name = name.as_bytes().to_owned();
-    let caller = thread::current().id();
-    let replacement = Arc::new(Mutex::new(Some(replacement)));
-    let pending = replacement.clone();
-    session
-        .enable_class_file_load_hook(move |event| {
-            if !event.redefining
-                || caller != thread::current().id()
-                || event.name.is_some_and(|value| value.to_bytes() != name)
-                || event.bytes != original
-            {
-                return None;
-            }
-            pending.lock().unwrap().take()
-        })
-        .map_err(map_jvm_error)?;
-    session
-        .retransform_classes(&[class])
-        .map_err(map_jvm_error)?;
-    if replacement.lock().unwrap().is_some() {
-        return Err(BridgeError::Jvm {
-            message: "JVMTI timing hook class changed during installation".into(),
-        });
-    }
-    Ok(())
 }

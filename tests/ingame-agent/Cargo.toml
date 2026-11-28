@@ -1,0 +1,13 @@
+[package]
+name = "mc-bridge-ingame-agent"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = true
+doctest = false
+
+[dependencies]
+mc-bridge = { path = "../.." }

@@ -31,6 +31,7 @@ public final class HookHost {
     private static native boolean closeCallbacks();
     private static native int nativeHook();
     private static native boolean verifyTimingArtifact(String profile, ClassLoader loader);
+    private static native boolean verifyObserveArtifact(String profile, ClassLoader loader);
 
     public static void premain(String args, Instrumentation agent) { instrumentation = agent; }
 
@@ -51,20 +52,23 @@ public final class HookHost {
             String profile = lines[0].replace(' ', '/');
             Map<String, HookTransform.Target> targets = new LinkedHashMap<>();
             Map<String, String> classes = new HashMap<>();
+            List<String[]> versionChecks = new ArrayList<>();
             for (int i = 1; i < lines.length; i++) {
                 var parts = lines[i].split(" ");
                 if (parts.length == 2) classes.put(parts[0], parts[1]);
+                else if (parts[0].equals("vfield") || parts[0].equals("vmethod")) versionChecks.add(parts);
                 else targets.put(parts[0], new HookTransform.Target(parts[0], parts[1], parts[2], parts[3]));
             }
             try (var model = new Fixture(targets, classes)) {
                 fixture = model;
                 model.verify();
+                check(verifyObserveArtifact(profile, model.loader), "production observe hooks on " + profile);
                 System.out.println(profile + " fixture OK");
             } finally {
                 fixture = null;
             }
             var artifact = artifacts.remove(profile);
-            if (artifact != null) auditArtifact(artifact, targets, profile, libraries);
+            if (artifact != null) auditArtifact(artifact, targets, versionChecks, profile, libraries);
             configurations++;
         }
         check(configurations == 10 && artifacts.isEmpty(), "unexpected matrix");
@@ -97,9 +101,50 @@ public final class HookHost {
         try (var bytes = zip.getInputStream(definition)) { return bytes.readAllBytes(); }
     }
 
-    private static void auditArtifact(Path path, Map<String, HookTransform.Target> targets, String profile,
+    private static void auditArtifact(Path path, Map<String, HookTransform.Target> targets,
+                                      List<String[]> versionChecks, String profile,
                                       URL[] libraries) throws Exception {
+        String expectedVersion = profile.split("/", 2)[0];
         try (var zip = new ZipFile(path.toFile())) {
+            var versionEntry = zip.getEntry("version.json");
+            if (versionEntry != null) {
+                try (var stream = zip.getInputStream(versionEntry)) {
+                    String json = new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                    String needle = "\"id\": \"" + expectedVersion + "\"";
+                    String compact = "\"id\":\"" + expectedVersion + "\"";
+                    check(json.contains(needle) || json.contains(compact),
+                            profile + " version.json mismatch");
+                }
+            }
+            for (var check : versionChecks) {
+                boolean isField = check[0].equals("vfield");
+                String owner = check[2];
+                String memberName = check[3];
+                String memberDesc = check[4];
+                byte[] bytes = artifactClass(zip, owner);
+                check(bytes != null, profile + " missing " + owner);
+                boolean[] found = { false };
+                new jdk.internal.org.objectweb.asm.ClassReader(bytes).accept(
+                        new jdk.internal.org.objectweb.asm.ClassVisitor(ASM9) {
+                            @Override
+                            public jdk.internal.org.objectweb.asm.FieldVisitor visitField(
+                                    int access, String name, String desc, String sig, Object val) {
+                                if (isField && memberName.equals(name) && memberDesc.equals(desc)) found[0] = true;
+                                return null;
+                            }
+
+                            @Override
+                            public jdk.internal.org.objectweb.asm.MethodVisitor visitMethod(
+                                    int access, String name, String desc, String sig, String[] ex) {
+                                if (!isField && memberName.equals(name) && memberDesc.equals(desc)) found[0] = true;
+                                return null;
+                            }
+                        },
+                        jdk.internal.org.objectweb.asm.ClassReader.SKIP_CODE
+                                | jdk.internal.org.objectweb.asm.ClassReader.SKIP_DEBUG
+                                | jdk.internal.org.objectweb.asm.ClassReader.SKIP_FRAMES);
+                check(found[0], profile + " version descriptor mismatch for " + check[1] + " " + memberName + memberDesc);
+            }
             for (var entry : byOwner(targets).entrySet()) {
                 byte[] bytes = artifactClass(zip, entry.getKey());
                 check(bytes != null, profile + " missing " + entry.getKey());
@@ -158,6 +203,7 @@ public final class HookHost {
                 if (retransformed) instrumentation.retransformClasses(owners);
             }
             check(verifyTimingArtifact(profile, loader), "production timing hooks on " + profile);
+            check(verifyObserveArtifact(profile, loader), "production observe hooks on " + profile);
         }
     }
 
@@ -283,6 +329,7 @@ public final class HookHost {
 
     private static final class Fixture implements AutoCloseable {
         private final ScheduledThreadPoolExecutor loop = new ScheduledThreadPoolExecutor(1);
+        final ClassLoader loader;
         private final Thread gameThread;
         private final Map<String, Method> methods = new HashMap<>();
         private final Map<Class<?>, List<HookTransform.Target>> hooks = new LinkedHashMap<>();
@@ -330,6 +377,7 @@ public final class HookHost {
                     return defineClass(name, bytes, 0, bytes.length);
                 }
             };
+            this.loader = loader;
             for (var target : targets.values()) {
                 var owner = loader.loadClass(target.owner().replace('/', '.'));
                 var signature = java.lang.invoke.MethodType.fromMethodDescriptorString(target.descriptor(), loader);

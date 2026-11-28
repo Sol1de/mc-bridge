@@ -14,6 +14,8 @@ final class PlayerFixture {
     private static native boolean checkInventory(int stage);
     private static native boolean checkActions(boolean inWorld);
     private static native boolean checkTiming(Class<?> client);
+    private static native boolean checkSubscriptions(ExecutorService render, Class<?> client);
+    private static native boolean checkPackets(ExecutorService render, Class<?> client, String version);
     private static native boolean checkDisconnect();
 
     static void run(Path output, String version) throws Exception {
@@ -36,7 +38,16 @@ final class PlayerFixture {
                     .replace("__WINDOW__", legacy ? "getWindow" : "handle")
                     .replace("__RESOURCE__", locationClass)
                     .replace("__ID__", legacy ? "getId" : "id")
-                    .replace("__NAME__", legacy ? "getName" : "name"));
+                    .replace("__NAME__", legacy ? "getName" : "name")
+                    .replace("__MOTION_METHODS__", legacy
+                            ? "public double getXa() { return movement.x; } public double getYa() { return movement.y; } public double getZa() { return movement.z; }"
+                            : "public Vec3 getMovement() { return movement; }")
+                    .replace("__TELEPORT_METHODS__", legacy
+                            ? "public int getId() { return id; } public double getX() { return x; } public double getY() { return y; } public double getZ() { return z; } public byte getyRot() { return yRotByte; } public byte getxRot() { return xRotByte; } public boolean isOnGround() { return onGround; }"
+                            : "public int id() { return id; } public PositionMoveRotation change() { return new PositionMoveRotation(new Vec3(x, y, z), yRotFloat, xRotFloat); } public java.util.Set<Relative> relatives() { return relatives; } public boolean onGround() { return onGround; }")
+                    .replace("__MOVE_ROT_METHODS__", legacy
+                            ? "public byte getyRot() { return yRotByte; } public byte getxRot() { return xRotByte; }"
+                            : "public float getYRot() { return yRotFloat; } public float getXRot() { return xRotFloat; }"));
             args.add(file.toString());
         }
         if (ToolProvider.getSystemJavaCompiler().run(null, null, null, args.toArray(String[]::new)) != 0) {
@@ -90,6 +101,12 @@ final class PlayerFixture {
             if (!render.submit(() -> checkTiming(client)).get()) {
                 throw new AssertionError(version + " timing hooks failed");
             }
+            if (!checkSubscriptions(render, client)) {
+                throw new AssertionError(version + " tick/frame subscriptions failed");
+            }
+            if (!checkPackets(render, client, version)) {
+                throw new AssertionError(version + " packet hooks failed");
+            }
             if (!checkDisconnect()) {
                 throw new AssertionError(version + " safe retryable disconnect failed");
             }
@@ -129,6 +146,14 @@ final class PlayerFixture {
                 }
             }
             """),
+        Map.entry("net/minecraft/client/User", """
+            package net.minecraft.client;
+            import java.util.UUID;
+            public class User {
+                public String getName() { Minecraft.onGameThread(); return "AccountUser"; }
+                public UUID getProfileId() { Minecraft.onGameThread(); return new UUID(0x0123456789abcdefL, -0x0123456789abcdefL); }
+            }
+            """),
         Map.entry("net/minecraft/client/OptionInstance", """
             package net.minecraft.client;
             public class OptionInstance<T> {
@@ -150,6 +175,7 @@ final class PlayerFixture {
         Map.entry("net/minecraft/client/renderer/GameRenderer", """
             package net.minecraft.client.renderer;
             import net.minecraft.client.Camera;
+            import net.minecraft.client.Minecraft;
             public class GameRenderer {
                 private final Camera camera = new Camera();
                 public Camera getMainCamera() { return camera; }
@@ -160,6 +186,13 @@ final class PlayerFixture {
                 public void render() {
                     getFov(camera, 0.25f, true);
                     getFov(camera, 0.75f, false);
+                    pick(0.625f);
+                }
+                public void pick(float partialTick) {
+                    Minecraft.onGameThread();
+                    // Overwrite arg slot 0 to verify Frame preserves the original partialTick.
+                    partialTick = 0.0f;
+                    if (partialTick != 0.0f) throw new AssertionError();
                 }
             }
             """),
@@ -355,18 +388,176 @@ final class PlayerFixture {
                 }
             }
             """),
+        Map.entry("net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", """
+            package net.minecraft.client.multiplayer;
+            import net.minecraft.client.Minecraft;
+            import net.minecraft.network.protocol.Packet;
+            import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+            public class ClientCommonPacketListenerImpl {
+                public void send(Packet packet) {
+                    Minecraft.onGameThread();
+                    if (packet instanceof ServerboundMovePlayerPacket mp) {
+                        Minecraft.getInstance().hookTrace.add("body:send:" + (int) mp.x + ":" + (int) mp.yRot + ":" + mp.onGround);
+                        if (mp.x == 12.0) {
+                            send(new ServerboundMovePlayerPacket(7.0, 0.0, 0.0, 0.0f, 0.0f, false, true, false));
+                        }
+                    } else {
+                        Minecraft.getInstance().hookTrace.add("body:send:other");
+                    }
+                }
+            }
+            """),
         Map.entry("net/minecraft/client/multiplayer/ClientPacketListener", """
             package net.minecraft.client.multiplayer;
             import java.util.*;
             import net.minecraft.client.Minecraft;
             import net.minecraft.network.chat.Component;
+            import net.minecraft.network.protocol.game.*;
             import net.minecraft.world.level.GameType;
-            public class ClientPacketListener {
+            public class ClientPacketListener extends ClientCommonPacketListenerImpl {
                 public Collection<PlayerInfo> getOnlinePlayers() {
                     Minecraft.onGameThread();
                     return List.of(new PlayerInfo(GameType.CREATIVE, new Component()), new PlayerInfo(null, null));
                 }
+                public void handleSetEntityMotion(ClientboundSetEntityMotionPacket packet) {
+                    var mc = Minecraft.getInstance();
+                    if (!mc.isSameThread()) {
+                        mc.execute(() -> handleSetEntityMotion(packet));
+                        return;
+                    }
+                    mc.hookTrace.add("body:motion:" + packet.getId() + ":" + packet.movement.x + "," + packet.movement.y + "," + packet.movement.z);
+                }
+                public void handleTeleportEntity(ClientboundTeleportEntityPacket packet) {
+                    Minecraft.onGameThread();
+                    Minecraft.getInstance().hookTrace.add("body:teleport:" + packet.__ID__());
+                }
+                public void handleMoveEntity(ClientboundMoveEntityPacket packet) {
+                    Minecraft.onGameThread();
+                    Minecraft.getInstance().hookTrace.add("body:move:" + packet.isOnGround());
+                }
+                public void handleEntityPositionSync(ClientboundEntityPositionSyncPacket packet) {
+                    Minecraft.onGameThread();
+                    Minecraft.getInstance().hookTrace.add("body:sync:" + packet.id());
+                }
             }
+            """),
+        Map.entry("net/minecraft/network/protocol/Packet", """
+            package net.minecraft.network.protocol;
+            public interface Packet {}
+            """),
+        Map.entry("net/minecraft/network/protocol/game/ServerboundMovePlayerPacket", """
+            package net.minecraft.network.protocol.game;
+            import net.minecraft.network.protocol.Packet;
+            public class ServerboundMovePlayerPacket implements Packet {
+                public double x, y, z;
+                public float yRot, xRot;
+                public boolean onGround, hasPos, hasRot;
+                public ServerboundMovePlayerPacket(double x, double y, double z, float yRot, float xRot,
+                                                   boolean onGround, boolean hasPos, boolean hasRot) {
+                    this.x = x; this.y = y; this.z = z;
+                    this.yRot = yRot; this.xRot = xRot;
+                    this.onGround = onGround; this.hasPos = hasPos; this.hasRot = hasRot;
+                }
+            }
+            """),
+        Map.entry("net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket", """
+            package net.minecraft.network.protocol.game;
+            import net.minecraft.network.protocol.Packet;
+            import net.minecraft.world.phys.Vec3;
+            public class ClientboundSetEntityMotionPacket implements Packet {
+                private final int id;
+                public final Vec3 movement;
+                public ClientboundSetEntityMotionPacket(int id, Vec3 movement) {
+                    this.id = id;
+                    this.movement = movement;
+                }
+                public int getId() { return id; }
+                __MOTION_METHODS__
+            }
+            """),
+        Map.entry("net/minecraft/network/protocol/game/VecDeltaCodec", """
+            package net.minecraft.network.protocol.game;
+            import net.minecraft.world.phys.Vec3;
+            public class VecDeltaCodec {
+                private Vec3 base = new Vec3(10.0, 20.0, 30.0);
+                public Vec3 decode(long xa, long ya, long za) {
+                    return new Vec3(base.x + xa / 4096.0, base.y + ya / 4096.0, base.z + za / 4096.0);
+                }
+            }
+            """),
+        Map.entry("net/minecraft/world/entity/Relative", """
+            package net.minecraft.world.entity;
+            public enum Relative { X, Y, Z, Y_ROT, X_ROT }
+            """),
+        Map.entry("net/minecraft/world/entity/PositionMoveRotation", """
+            package net.minecraft.world.entity;
+            import net.minecraft.world.phys.Vec3;
+            public record PositionMoveRotation(Vec3 position, float yRot, float xRot) {}
+            """),
+        Map.entry("net/minecraft/network/protocol/game/ClientboundTeleportEntityPacket", """
+            package net.minecraft.network.protocol.game;
+            import java.util.Set;
+            import net.minecraft.network.protocol.Packet;
+            import net.minecraft.world.entity.PositionMoveRotation;
+            import net.minecraft.world.entity.Relative;
+            import net.minecraft.world.phys.Vec3;
+            public class ClientboundTeleportEntityPacket implements Packet {
+                private final int id;
+                private final double x, y, z;
+                private final byte yRotByte, xRotByte;
+                private final float yRotFloat, xRotFloat;
+                private final boolean onGround;
+                private final Set<Relative> relatives;
+                public ClientboundTeleportEntityPacket(int id, double x, double y, double z,
+                                                     byte yRotByte, byte xRotByte,
+                                                     float yRotFloat, float xRotFloat,
+                                                     boolean onGround, Set<Relative> relatives) {
+                    this.id = id; this.x = x; this.y = y; this.z = z;
+                    this.yRotByte = yRotByte; this.xRotByte = xRotByte;
+                    this.yRotFloat = yRotFloat; this.xRotFloat = xRotFloat;
+                    this.onGround = onGround; this.relatives = relatives;
+                }
+                __TELEPORT_METHODS__
+            }
+            """),
+        Map.entry("net/minecraft/network/protocol/game/ClientboundMoveEntityPacket", """
+            package net.minecraft.network.protocol.game;
+            import net.minecraft.network.protocol.Packet;
+            import net.minecraft.world.entity.Entity;
+            import net.minecraft.world.level.Level;
+            public class ClientboundMoveEntityPacket implements Packet {
+                private final int entityId;
+                private final short xa, ya, za;
+                private final byte yRotByte, xRotByte;
+                private final float yRotFloat, xRotFloat;
+                private final boolean hasPos, hasRot, onGround;
+                public ClientboundMoveEntityPacket(int entityId, short xa, short ya, short za,
+                                                 byte yRotByte, byte xRotByte,
+                                                 float yRotFloat, float xRotFloat,
+                                                 boolean hasPos, boolean hasRot, boolean onGround) {
+                    this.entityId = entityId; this.xa = xa; this.ya = ya; this.za = za;
+                    this.yRotByte = yRotByte; this.xRotByte = xRotByte;
+                    this.yRotFloat = yRotFloat; this.xRotFloat = xRotFloat;
+                    this.hasPos = hasPos; this.hasRot = hasRot; this.onGround = onGround;
+                }
+                public Entity getEntity(Level level) {
+                    return level instanceof net.minecraft.client.multiplayer.ClientLevel cl ? cl.getEntity(entityId) : null;
+                }
+                public short getXa() { return xa; }
+                public short getYa() { return ya; }
+                public short getZa() { return za; }
+                public boolean hasPosition() { return hasPos; }
+                public boolean hasRotation() { return hasRot; }
+                public boolean isOnGround() { return onGround; }
+                __MOVE_ROT_METHODS__
+            }
+            """),
+        Map.entry("net/minecraft/network/protocol/game/ClientboundEntityPositionSyncPacket", """
+            package net.minecraft.network.protocol.game;
+            import net.minecraft.network.protocol.Packet;
+            import net.minecraft.world.entity.PositionMoveRotation;
+            public record ClientboundEntityPositionSyncPacket(int id, PositionMoveRotation values, boolean onGround)
+                    implements Packet {}
             """),
         Map.entry("net/minecraft/client/multiplayer/PlayerInfo", """
             package net.minecraft.client.multiplayer;
@@ -411,7 +602,10 @@ final class PlayerFixture {
                 public ClientLevel level;
                 public HitResult hitResult;
                 public Screen screen;
-                public ClientPacketListener getConnection() { onGameThread(); return new ClientPacketListener(); }
+                public ClientPacketListener connection = new ClientPacketListener();
+                public final User user = new User();
+                public ClientPacketListener getConnection() { onGameThread(); return connection; }
+                public User getUser() { onGameThread(); return user; }
                 public final MultiPlayerGameMode gameMode = new MultiPlayerGameMode();
                 public final MouseHandler mouseHandler = new MouseHandler();
                 public final Options options = new Options();
@@ -419,6 +613,8 @@ final class PlayerFixture {
                 public final net.minecraft.client.renderer.GameRenderer gameRenderer =
                         new net.minecraft.client.renderer.GameRenderer();
                 private int rightClickDelay, missTime;
+                public final java.util.List<String> hookTrace = new java.util.ArrayList<>();
+                public boolean riding;
                 public Window getWindow() { onGameThread(); return new Window(); }
                 public static Minecraft getInstance() { return INSTANCE; }
                 public static void onGameThread() {
@@ -515,6 +711,105 @@ final class PlayerFixture {
                 }
                 public void tick() {
                     onGameThread();
+                    if (player != null && level != null && !riding) {
+                        player.sendPosition();
+                    }
+                    hookTrace.add("tick");
+                }
+                public static void runSubscriptionStage(ExecutorService executor, int stage) throws Exception {
+                    executor.submit(() -> subscriptionStage(stage)).get();
+                }
+                public static void subscriptionStage(int stage) {
+                    onGameThread();
+                    INSTANCE.hookTrace.clear();
+                    switch (stage) {
+                        case 0 -> {
+                            INSTANCE.level = null;
+                            INSTANCE.player = null;
+                            INSTANCE.riding = false;
+                            INSTANCE.tick();
+                            INSTANCE.gameRenderer.pick(0.25f);
+                        }
+                        case 1 -> {
+                            INSTANCE.level = new ClientLevel();
+                            INSTANCE.player = new LocalPlayer();
+                            INSTANCE.riding = false;
+                            INSTANCE.tick();
+                            INSTANCE.gameRenderer.pick(0.625f);
+                        }
+                        case 2 -> {
+                            INSTANCE.riding = true;
+                            INSTANCE.tick();
+                            INSTANCE.gameRenderer.pick(0.875f);
+                        }
+                        default -> throw new AssertionError("unknown subscription stage " + stage);
+                    }
+                }
+                public static String takeHookTrace() {
+                    String joined = String.join(",", INSTANCE.hookTrace);
+                    INSTANCE.hookTrace.clear();
+                    return joined;
+                }
+                public static void runPacketStage(ExecutorService executor, int stage, boolean legacy) throws Exception {
+                    executor.submit(() -> packetStage(stage, legacy)).get();
+                }
+                public static String takeHookTraceOn(ExecutorService executor) throws Exception {
+                    return executor.submit(Minecraft::takeHookTrace).get();
+                }
+                public static void packetStage(int stage, boolean legacy) {
+                    onGameThread();
+                    if (stage == 0) {
+                        INSTANCE.level = new ClientLevel();
+                        INSTANCE.player = new LocalPlayer();
+                        INSTANCE.connection = new ClientPacketListener();
+                        INSTANCE.hookTrace.clear();
+                        return;
+                    }
+                    var conn = INSTANCE.connection;
+                    switch (stage) {
+                        case 1 -> conn.handleSetEntityMotion(new net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket(
+                                58, new Vec3(3.0, 1.0, -2.0)));
+                        case 2 -> conn.handleTeleportEntity(new net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket(
+                                58, 12.0, 65.0, -4.0, (byte) 64, (byte) -32, 90.0f, -45.0f, true,
+                                java.util.Set.of(net.minecraft.world.entity.Relative.X, net.minecraft.world.entity.Relative.Y_ROT)));
+                        case 3 -> conn.handleMoveEntity(new net.minecraft.network.protocol.game.ClientboundMoveEntityPacket(
+                                58, (short) 4096, (short) -2048, (short) 8192, (byte) 64, (byte) -64, 135.5f, -45.25f,
+                                true, true, false));
+                        case 4 -> {
+                            if (!legacy) {
+                                conn.handleEntityPositionSync(new net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket(
+                                        58, new net.minecraft.world.entity.PositionMoveRotation(new Vec3(1.0, 2.0, 3.0), 45.0f, 15.0f), true));
+                            }
+                        }
+                        case 5 -> {
+                            // Unmatched packet type + inactive listener must be ignored by hook.
+                            conn.send(new net.minecraft.network.protocol.Packet() {});
+                            new ClientPacketListener().send(new net.minecraft.network.protocol.game.ServerboundMovePlayerPacket(
+                                    9.0, 0.0, 0.0, 0.0f, 0.0f, false, true, false));
+                            // Outgoing pos+rot, rot-only (hasPos=false), pos=2 (for nested send on 12), pos=4, drop pos=8.
+                            conn.send(new net.minecraft.network.protocol.game.ServerboundMovePlayerPacket(
+                                    2.0, 64.0, 3.0, 15.0f, 30.0f, false, true, true));
+                        }
+                        case 6 -> conn.send(new net.minecraft.network.protocol.game.ServerboundMovePlayerPacket(
+                                99.0, 99.0, 99.0, 45.0f, 10.0f, true, false, true));
+                        case 7 -> conn.send(new net.minecraft.network.protocol.game.ServerboundMovePlayerPacket(
+                                4.0, 0.0, 0.0, 0.0f, 0.0f, false, true, false));
+                        case 8 -> conn.send(new net.minecraft.network.protocol.game.ServerboundMovePlayerPacket(
+                                8.0, 0.0, 0.0, 0.0f, 0.0f, false, true, false));
+                        case 9 -> {
+                            // Simulated server disconnect replaces listener.
+                            INSTANCE.connection = new ClientPacketListener();
+                        }
+                        case 10 -> {
+                            // Disconnect to null listener.
+                            INSTANCE.connection = null;
+                        }
+                        default -> throw new AssertionError("unknown packet stage " + stage);
+                    }
+                }
+                public static void packetOffThreadMotion() {
+                    INSTANCE.connection.handleSetEntityMotion(new net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket(
+                            58, new Vec3(3.0, 0.0, 0.0)));
                 }
                 public static float timingStage(int stage) {
                     onGameThread();
@@ -591,6 +886,10 @@ final class PlayerFixture {
                 public boolean respawned;
                 public int dropCalls;
                 @Override public void setSprinting(boolean value) { Minecraft.onGameThread(); sprinting = value; }
+                public void sendPosition() {
+                    Minecraft.onGameThread();
+                    Minecraft.getInstance().hookTrace.add("sendPosition");
+                }
                 public void respawn() { Minecraft.onGameThread(); respawned = true; }
                 public boolean drop(boolean entireStack) {
                     Minecraft.onGameThread();
@@ -714,6 +1013,9 @@ final class PlayerFixture {
                 protected boolean sprinting;
                 private boolean grounded;
                 private Vec3 position = new Vec3(4, 5, 6), velocity = new Vec3(0, 0, 0);
+                private final net.minecraft.network.protocol.game.VecDeltaCodec positionCodec =
+                        new net.minecraft.network.protocol.game.VecDeltaCodec();
+                public net.minecraft.network.protocol.game.VecDeltaCodec getPositionCodec() { return positionCodec; }
                 public int getId() { Minecraft.onGameThread(); return id; }
                 public boolean isRemoved() { Minecraft.onGameThread(); return removed; }
                 public UUID getUUID() { return new UUID(0xabcdefL, -1); }

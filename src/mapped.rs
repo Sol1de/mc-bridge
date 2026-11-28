@@ -350,6 +350,8 @@ impl<'local> Mapped<'_, 'local> {
 
     readers! {
         call_bool, call_primitive, Boolean, z, bool;
+        call_byte, call_primitive, Byte, b, i8;
+        call_short, call_primitive, Short, s, i16;
         call_int, call_primitive, Int, i, i32;
         call_float, call_primitive, Float, f, f32;
         call_double, call_primitive, Double, d, f64;

@@ -119,6 +119,30 @@ fn mapping_plan() -> String {
                 .unwrap();
             writeln!(plan, "{key} {}", class.runtime_name).unwrap();
         }
+        // Version-discriminating members so a JAR of one version cannot pass the other.
+        let fall = selection
+            .field(&"minecraft.entity.fall_distance".parse().unwrap())
+            .unwrap();
+        writeln!(
+            plan,
+            "vfield fall {} {} {}",
+            fall.owner, fall.runtime_name, fall.descriptor
+        )
+        .unwrap();
+        for (key, symbol) in [
+            ("fov", "game_renderer.get_fov"),
+            ("move_yrot", "move_entity_packet.get_y_rot"),
+        ] {
+            let method = selection
+                .method(&format!("minecraft.{symbol}").parse().unwrap())
+                .unwrap();
+            writeln!(
+                plan,
+                "vmethod {key} {} {} {}",
+                method.owner, method.runtime_name, method.descriptor
+            )
+            .unwrap();
+        }
         plan.push('\n');
     }
     plan
@@ -241,7 +265,9 @@ pub extern "system" fn Java_HookHost_verifyTimingArtifact(
         let backend = Backend::Jvm(unsafe { Connection::connect_existing() }.unwrap());
         backend
             .with_env(|env| {
-                let profile = unsafe { JString::from_raw(env, profile) }.try_to_string(env)?;
+                let profile_str = unsafe { JString::from_raw(env, profile) };
+                let profile = profile_str.try_to_string(env)?;
+                let _ = profile_str.into_raw();
                 let mut parts = profile.split('/');
                 let version = parts.next().unwrap();
                 let launcher = crate::parse_launcher(parts.next().unwrap());
@@ -266,6 +292,52 @@ pub extern "system" fn Java_HookHost_verifyTimingArtifact(
         Ok(Ok(())) => true,
         Ok(Err(error)) => {
             eprintln!("production timing hooks: {error}");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_HookHost_verifyObserveArtifact(
+    _: *mut sys::JNIEnv,
+    _: sys::jclass,
+    profile: sys::jstring,
+    loader: sys::jobject,
+) -> sys::jboolean {
+    use crate::{hooks::verify_hooks_install_restore, members::MemberCache, session::Backend};
+
+    let result = std::panic::catch_unwind(|| {
+        let backend = Backend::Jvm(unsafe { Connection::connect_existing() }.unwrap());
+        let outcome = backend
+            .with_env(|env| {
+                let profile_str = unsafe { JString::from_raw(env, profile) };
+                let profile = profile_str.try_to_string(env)?;
+                let _ = profile_str.into_raw();
+                let mut parts = profile.split('/');
+                let version = parts.next().unwrap();
+                let launcher = crate::parse_launcher(parts.next().unwrap());
+                let loader_kind = crate::parse_loader(parts.next().unwrap());
+                let selection = crate::environment::dataset()
+                    .unwrap()
+                    .select(version, launcher, loader_kind)
+                    .unwrap();
+                let loader = unsafe { JObject::from_raw(env, loader) };
+                let loader_global = env.new_global_ref(&loader)?;
+                let _ = loader.into_raw();
+                let members = MemberCache::new(selection, loader_global);
+                let res = verify_hooks_install_restore(&backend, env, &members);
+                members.destroy_in_env(env);
+                Ok(res)
+            })
+            .and_then(|result| result);
+        let close_res = backend.close();
+        outcome.and(close_res)
+    });
+    match result {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            eprintln!("production observe hooks: {error}");
             false
         }
         Err(_) => false,
