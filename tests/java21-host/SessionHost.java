@@ -33,7 +33,6 @@ public final class SessionHost {
     private static native boolean checkMemberResolution12111();
     private static native boolean checkSignatureMismatchAndAbsent();
     private static native boolean checkSessionCacheOnActiveLoader(int expectedEntityId);
-    private static native boolean checkClassLoaderSwitch(ClassLoader loaderA, ClassLoader loaderB);
 
     public static final class BrokenMessageException extends RuntimeException {
         @Override
@@ -1003,13 +1002,5 @@ public final class SessionHost {
                 throw new AssertionError("Session 2 cache check on loaderB failed");
             }
         });
-
-        // Classloader switch within an active session (loaderA -> loaderB).
-        withActiveLoaders(new ClassLoader[]{loaderA}, () -> {
-            if (!checkClassLoaderSwitch(loaderA, loaderB)) {
-                throw new AssertionError("ClassLoader switch & invalidation check failed");
-            }
-        });
-
     }
 }

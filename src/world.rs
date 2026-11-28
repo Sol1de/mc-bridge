@@ -2,10 +2,12 @@ use crate::{
     BridgeError, EntitySnapshot, GameMode, Result, Session, Vec3,
     environment::map_local_jni_error,
     mapped::Mapped,
+    members::ExpectedMethod,
     player::{component_text, profile_name, read_entity, read_mode, read_uuid},
 };
 use jvm_link::jni::{
-    objects::{JObject, JValue},
+    ids::JMethodID,
+    objects::{JClass, JObject, JValue},
     refs::Weak,
     signature::{JavaType, Primitive, ReturnType},
 };
@@ -135,6 +137,15 @@ impl CurrentWorld {
             && same_target(game, reference, entity)?
         {
             return Ok(*handle);
+        }
+        if self.entities.len() >= 256 && self.entities.len().is_power_of_two() {
+            self.entities.retain(|_, (_, reference)| {
+                let Ok(Some(local)) = reference.upgrade_local(game.env) else {
+                    return false;
+                };
+                game.env.delete_local_ref(local);
+                true
+            });
         }
         let handle = EntityHandle {
             generation: self.info.generation,
@@ -302,22 +313,26 @@ impl Session {
         radius: u8,
     ) -> Result<Option<Vec<(BlockPos, BlockSample)>>> {
         if radius > 32 {
-            return Err(invalid("radius", "must be at most 32"));
+            return Err(BridgeError::invalid("radius", "must be at most 32"));
         }
         let radius = i32::from(radius);
         if [center.x, center.y, center.z]
             .into_iter()
             .any(|axis| axis.checked_sub(radius).is_none() || axis.checked_add(radius).is_none())
         {
-            return Err(invalid("center", "cube exceeds i32 block coordinates"));
+            return Err(BridgeError::invalid(
+                "center",
+                "cube exceeds i32 block coordinates",
+            ));
         }
         self.with_world(move |game, _, level, _, _| {
+            let reader = BlockReader::resolve(game)?;
             let mut samples = Vec::with_capacity((2 * radius + 1).pow(3) as usize);
             for y in center.y - radius..=center.y + radius {
                 for z in center.z - radius..=center.z + radius {
                     for x in center.x - radius..=center.x + radius {
                         let pos = BlockPos { x, y, z };
-                        let sample = game.frame(24, |game| read_block(game, level, pos))?;
+                        let sample = game.frame(24, |game| reader.read(game, level, pos))?;
                         samples.push((pos, sample));
                     }
                 }
@@ -332,7 +347,7 @@ impl Session {
             .into_iter()
             .all(f64::is_finite)
         {
-            return Err(invalid("ray", "endpoints must be finite"));
+            return Err(BridgeError::invalid("ray", "endpoints must be finite"));
         }
         self.with_world(move |game, _, level, player, world| {
             let start = new_vec3(game, from)?;
@@ -443,36 +458,150 @@ pub(crate) fn new_block_pos<'local>(
     )
 }
 
+struct BlockReader<'local> {
+    block_pos_cls: JClass<'local>,
+    block_pos_new: JMethodID,
+    get_block_state: JMethodID,
+    get_block: JMethodID,
+    get_description_id: JMethodID,
+    get_collision_shape: JMethodID,
+    get_fluid_state: JMethodID,
+    is_air: JMethodID,
+    can_be_replaced: JMethodID,
+    shape_is_empty: JMethodID,
+    fluid_is_empty: JMethodID,
+}
+
+impl<'local> BlockReader<'local> {
+    fn resolve(game: &mut Mapped<'_, 'local>) -> Result<Self> {
+        let method = |game: &mut Mapped<'_, 'local>, symbol: &str, args: &[JavaType], ret| {
+            game.members
+                .method(game.env, symbol, ExpectedMethod::instance(args, ret))?
+                .instance_id(symbol)
+        };
+        let bool_ret = ReturnType::Primitive(Primitive::Boolean);
+        let pos_ctor = game.members.method(
+            game.env,
+            "minecraft.block_pos.new",
+            ExpectedMethod::instance(&[INT; 3], ReturnType::Primitive(Primitive::Void)),
+        )?;
+        let block_pos_cls = game.members.method_owner_class(game.env, &pos_ctor)?;
+        Ok(Self {
+            block_pos_cls,
+            block_pos_new: pos_ctor.instance_id("minecraft.block_pos.new")?,
+            get_block_state: method(
+                game,
+                "minecraft.level.get_block_state",
+                &[JavaType::Object],
+                ReturnType::Object,
+            )?,
+            get_block: method(
+                game,
+                "minecraft.block_state.get_block",
+                &[],
+                ReturnType::Object,
+            )?,
+            get_description_id: method(
+                game,
+                "minecraft.block.get_description_id",
+                &[],
+                ReturnType::Object,
+            )?,
+            get_collision_shape: method(
+                game,
+                "minecraft.block_state.get_collision_shape",
+                &[JavaType::Object; 2],
+                ReturnType::Object,
+            )?,
+            get_fluid_state: method(
+                game,
+                "minecraft.block_state.get_fluid_state",
+                &[],
+                ReturnType::Object,
+            )?,
+            is_air: method(game, "minecraft.block_state.is_air", &[], bool_ret)?,
+            can_be_replaced: method(game, "minecraft.block_state.can_be_replaced", &[], bool_ret)?,
+            shape_is_empty: method(game, "minecraft.voxel_shape.is_empty", &[], bool_ret)?,
+            fluid_is_empty: method(game, "minecraft.fluid_state.is_empty", &[], bool_ret)?,
+        })
+    }
+
+    fn read(
+        &self,
+        game: &mut Mapped<'_, '_>,
+        level: &JObject<'_>,
+        pos: BlockPos,
+    ) -> Result<BlockSample> {
+        fn call_obj<'local>(
+            env: &mut jvm_link::jni::Env<'local>,
+            obj: &JObject<'_>,
+            mid: JMethodID,
+            args: &[jvm_link::jni::sys::jvalue],
+        ) -> Result<JObject<'local>> {
+            if obj.is_null() {
+                return Err(jvm_error("null block object"));
+            }
+            unsafe { env.call_method_unchecked(obj, mid, ReturnType::Object, args) }
+                .and_then(|v| v.l())
+                .map_err(|error| map_local_jni_error(env, error))
+        }
+        fn call_bool(
+            env: &mut jvm_link::jni::Env<'_>,
+            obj: &JObject<'_>,
+            mid: JMethodID,
+        ) -> Result<bool> {
+            if obj.is_null() {
+                return Err(jvm_error("null block object"));
+            }
+            unsafe {
+                env.call_method_unchecked(obj, mid, ReturnType::Primitive(Primitive::Boolean), &[])
+            }
+            .and_then(|v| v.z())
+            .map_err(|error| map_local_jni_error(env, error))
+        }
+        let pos_obj = unsafe {
+            game.env.new_object_unchecked(
+                &self.block_pos_cls,
+                self.block_pos_new,
+                &[pos.x, pos.y, pos.z].map(|axis| JValue::Int(axis).as_jni()),
+            )
+        }
+        .map_err(|error| map_local_jni_error(game.env, error))?;
+        let state = call_obj(
+            game.env,
+            level,
+            self.get_block_state,
+            &[JValue::Object(&pos_obj).as_jni()],
+        )?;
+        let block = call_obj(game.env, &state, self.get_block, &[])?;
+        let id = call_obj(game.env, &block, self.get_description_id, &[])?;
+        let shape = call_obj(
+            game.env,
+            &state,
+            self.get_collision_shape,
+            &[
+                JValue::Object(level).as_jni(),
+                JValue::Object(&pos_obj).as_jni(),
+            ],
+        )?;
+        let fluid = call_obj(game.env, &state, self.get_fluid_state, &[])?;
+        Ok(BlockSample {
+            block_id: game.string(id)?,
+            air: call_bool(game.env, &state, self.is_air)?,
+            replaceable: call_bool(game.env, &state, self.can_be_replaced)?,
+            collision_empty: call_bool(game.env, &shape, self.shape_is_empty)?,
+            fluid: !call_bool(game.env, &fluid, self.fluid_is_empty)?,
+        })
+    }
+}
+
 fn read_block(
     game: &mut Mapped<'_, '_>,
     level: &JObject<'_>,
     pos: BlockPos,
 ) -> Result<BlockSample> {
-    let pos = new_block_pos(game, pos)?;
-    let state = object_call(
-        game,
-        level,
-        "minecraft.level.get_block_state",
-        &[JavaType::Object],
-        &[(&pos).into()],
-    )?;
-    let block = game.call_object(&state, "minecraft.block_state.get_block")?;
-    let id = game.call_object(&block, "minecraft.block.get_description_id")?;
-    let shape = object_call(
-        game,
-        &state,
-        "minecraft.block_state.get_collision_shape",
-        &[JavaType::Object; 2],
-        &[level.into(), (&pos).into()],
-    )?;
-    let fluid = game.call_object(&state, "minecraft.block_state.get_fluid_state")?;
-    Ok(BlockSample {
-        block_id: game.string(id)?,
-        air: game.call_bool(&state, "minecraft.block_state.is_air")?,
-        replaceable: game.call_bool(&state, "minecraft.block_state.can_be_replaced")?,
-        collision_empty: game.call_bool(&shape, "minecraft.voxel_shape.is_empty")?,
-        fluid: !game.call_bool(&fluid, "minecraft.fluid_state.is_empty")?,
-    })
+    let reader = BlockReader::resolve(game)?;
+    reader.read(game, level, pos)
 }
 
 fn read_hit(
@@ -491,11 +620,7 @@ fn read_hit(
         return Ok(Hit::Miss);
     }
     let location = game.call_object(hit, "minecraft.hit_result.get_location")?;
-    let location = Vec3 {
-        x: game.field_double(&location, "minecraft.vec3.x")?,
-        y: game.field_double(&location, "minecraft.vec3.y")?,
-        z: game.field_double(&location, "minecraft.vec3.z")?,
-    };
+    let location = game.vec3(&location)?;
     let block = game.static_object("minecraft.hit_result_type.block")?;
     if game.same_object(&kind, &block)? {
         let pos = game.call_object(hit, "minecraft.block_hit_result.get_block_pos")?;
@@ -550,10 +675,6 @@ fn read_hit(
         handle,
         location,
     })
-}
-
-fn invalid(argument: &'static str, reason: &'static str) -> BridgeError {
-    BridgeError::InvalidArgument { argument, reason }
 }
 
 fn jvm_error(message: &str) -> BridgeError {

@@ -97,7 +97,10 @@ impl Session {
                 .i()
                 .map_err(|error| map_local_jni_error(game.env, error))?;
             if slot >= slot_count {
-                return Err(invalid("slot", "slot index is outside the open menu"));
+                return Err(BridgeError::invalid(
+                    "slot",
+                    "slot index is outside the open menu",
+                ));
             }
             let game_mode = game.field_object(client, "minecraft.client.game_mode")?;
             if game_mode.is_null() {
@@ -166,27 +169,29 @@ impl Session {
 const INT: JavaType = JavaType::Primitive(Primitive::Int);
 const VOID: ReturnType = ReturnType::Primitive(Primitive::Void);
 
-fn invalid(argument: &'static str, reason: &'static str) -> BridgeError {
-    BridgeError::InvalidArgument { argument, reason }
-}
-
 fn validate_hotbar_slot(slot: u8) -> Result<()> {
     if slot > 8 {
-        return Err(invalid("slot", "hotbar slot must be between 0 and 8"));
+        return Err(BridgeError::invalid(
+            "slot",
+            "hotbar slot must be between 0 and 8",
+        ));
     }
     Ok(())
 }
 
 fn validate_click_slot_args(slot: i32, button: u8, action: ClickAction) -> Result<()> {
     if slot < 0 {
-        return Err(invalid("slot", "slot index must be non-negative"));
+        return Err(BridgeError::invalid(
+            "slot",
+            "slot index must be non-negative",
+        ));
     }
     let valid_button = match action {
         ClickAction::Pickup | ClickAction::QuickMove | ClickAction::Throw => button <= 1,
         ClickAction::Swap => button <= 8 || button == 40,
     };
     if !valid_button {
-        return Err(invalid(
+        return Err(BridgeError::invalid(
             "button",
             match action {
                 ClickAction::Swap => "swap button must be 0..=8 or 40 (offhand)",

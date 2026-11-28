@@ -62,13 +62,16 @@ impl Session {
             inside,
         } = hit
         else {
-            return Err(invalid("hit", "expected a block hit"));
+            return Err(BridgeError::invalid("hit", "expected a block hit"));
         };
         if ![location.x, location.y, location.z]
             .into_iter()
             .all(f64::is_finite)
         {
-            return Err(invalid("hit", "location coordinates must be finite"));
+            return Err(BridgeError::invalid(
+                "hit",
+                "location coordinates must be finite",
+            ));
         }
         self.with_controller(move |game, mode, _, player| {
             let pos = new_block_pos(game, pos)?;
@@ -237,7 +240,7 @@ fn entity<'local>(
         &[id.into()],
     )?;
     if target.is_null() || game.call_bool(&target, "minecraft.entity.is_removed")? {
-        return Err(invalid("entity_id", "unknown entity"));
+        return Err(BridgeError::invalid("entity_id", "unknown entity"));
     }
     Ok(target)
 }
@@ -269,8 +272,4 @@ fn swing(game: &mut Mapped<'_, '_>, player: &JObject<'_>, hand: &JObject<'_>) ->
         &[JValue::Object(hand).as_jni()],
     )?;
     Ok(())
-}
-
-fn invalid(argument: &'static str, reason: &'static str) -> BridgeError {
-    BridgeError::InvalidArgument { argument, reason }
 }

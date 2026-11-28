@@ -74,6 +74,16 @@ impl Subscription {
         if self.entry.is_restored() {
             return Ok(());
         }
+        let _op_guard = if self.entry.is_running_on_current_thread() {
+            None
+        } else {
+            match self.entry.lifecycle.admit() {
+                Ok(guard) => Some(guard),
+                // Session::disconnect already owns teardown and bytecode restoration.
+                Err(BridgeError::Disconnected) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        };
         if let Some(packets) = self.entry.packets.as_ref().and_then(Weak::upgrade) {
             release_unsubscribed_packets(&packets, &self.entry.packet_kinds)?;
         }
@@ -87,6 +97,10 @@ impl Subscription {
         };
         backend.with_env(|env| Ok(registry.remove_subscription(&backend, env, &self.entry)))??;
         self.entry.mark_restored();
+        drop(registry);
+        if let Some(hooks) = self.entry.hooks.upgrade() {
+            hooks.remove_restored(&self.entry);
+        }
         Ok(())
     }
 
@@ -259,6 +273,7 @@ pub(crate) struct SubEntry {
     pub(crate) backend: Weak<Backend>,
     pub(crate) members: Weak<MemberCache>,
     pub(crate) packets: Option<Weak<SessionPackets>>,
+    hooks: Weak<SessionHooks>,
     callback: Mutex<Callback>,
     errors: Mutex<VecDeque<BridgeError>>,
     state: Mutex<SubState>,
@@ -276,22 +291,23 @@ impl fmt::Debug for SubEntry {
 
 impl SubEntry {
     fn new(
-        targets: Vec<(i64, HookTarget)>,
         packet_kinds: Vec<PacketKind>,
         lifecycle: Arc<LifecycleControl>,
         backend: &Arc<Backend>,
         members: &Arc<MemberCache>,
         packets: Option<Weak<SessionPackets>>,
+        hooks: &Arc<SessionHooks>,
         callback: Callback,
     ) -> Arc<Self> {
         Arc::new(Self {
             active: AtomicBool::new(true),
-            targets: Mutex::new(targets),
+            targets: Mutex::new(Vec::new()),
             packet_kinds,
             lifecycle,
             backend: Arc::downgrade(backend),
             members: Arc::downgrade(members),
             packets,
+            hooks: Arc::downgrade(hooks),
             callback: Mutex::new(callback),
             errors: Mutex::new(VecDeque::new()),
             state: Mutex::new(SubState {
@@ -338,6 +354,11 @@ impl SubEntry {
             .restored = true;
     }
 
+    fn is_running_on_current_thread(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight > 0 && state.running_thread == Some(thread::current().id())
+    }
+
     fn wait_until_idle(&self) {
         let current = thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,12 +368,20 @@ impl SubEntry {
     }
 
     pub(crate) fn enter_callback(&self) -> Option<SubCallbackGuard<'_>> {
+        let current = thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_active() {
             return None;
         }
+        if state.in_flight > 0 && state.running_thread == Some(current) {
+            drop(state);
+            self.push_error(BridgeError::Jvm {
+                message: "re-entrant subscription callback skipped".to_owned(),
+            });
+            return None;
+        }
         state.in_flight += 1;
-        state.running_thread = Some(thread::current().id());
+        state.running_thread = Some(current);
         Some(SubCallbackGuard(self))
     }
 
@@ -455,6 +484,11 @@ impl SessionHooks {
             .subs
             .iter()
             .any(|sub| sub.is_active() && sub.packet_kinds.contains(&kind))
+    }
+
+    fn remove_restored(&self, target: &Arc<SubEntry>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.subs.retain(|s| !Arc::ptr_eq(s, target));
     }
 
     pub(crate) fn release(&self, backend: &Backend) -> Result<()> {
@@ -563,6 +597,7 @@ struct ClassEntry {
 #[derive(Default)]
 struct ClassRegistry {
     native_users: usize,
+    native_enabled: bool,
     classes: Vec<ClassEntry>,
 }
 
@@ -580,25 +615,27 @@ impl ClassRegistry {
     }
 
     fn acquire_native_user(&mut self, env: &mut Env<'_>) -> Result<()> {
-        if self.native_users == 0 {
+        if self.native_users == 0 || !self.native_enabled {
             let hooks_cls =
                 bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
-            let observe = unsafe {
-                NativeMethod::from_raw_parts(
-                    jstr(c"nativeObserve"),
-                    jstr(c"(JIF)V"),
-                    native_observe as *mut _,
-                )
-            };
-            let intercept = unsafe {
-                NativeMethod::from_raw_parts(
-                    jstr(c"nativeIntercept"),
-                    jstr(c"(JILjava/lang/Object;Ljava/lang/Object;)I"),
-                    native_intercept as *mut _,
-                )
-            };
-            unsafe { env.register_native_methods(&hooks_cls, &[observe, intercept]) }
-                .map_err(|e| map_local_jni_error(env, e))?;
+            if self.native_users == 0 {
+                let observe = unsafe {
+                    NativeMethod::from_raw_parts(
+                        jstr(c"nativeObserve"),
+                        jstr(c"(JIF)V"),
+                        native_observe as *mut _,
+                    )
+                };
+                let intercept = unsafe {
+                    NativeMethod::from_raw_parts(
+                        jstr(c"nativeIntercept"),
+                        jstr(c"(JILjava/lang/Object;Ljava/lang/Object;)I"),
+                        native_intercept as *mut _,
+                    )
+                };
+                unsafe { env.register_native_methods(&hooks_cls, &[observe, intercept]) }
+                    .map_err(|e| map_local_jni_error(env, e))?;
+            }
             if let Err(err) = env
                 .call_static_method(
                     &hooks_cls,
@@ -608,11 +645,14 @@ impl ClassRegistry {
                 )
                 .map_err(|e| map_local_jni_error(env, e))
             {
-                let _ = env.unregister_native_methods(&hooks_cls);
+                if self.native_users == 0 {
+                    let _ = env.unregister_native_methods(&hooks_cls);
+                }
                 env.delete_local_ref(hooks_cls);
                 return Err(err);
             }
             env.delete_local_ref(hooks_cls);
+            self.native_enabled = true;
         }
         self.native_users += 1;
         Ok(())
@@ -625,6 +665,7 @@ impl ClassRegistry {
         if self.native_users == 1 {
             let hooks_cls =
                 bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
+            self.native_enabled = false;
             let idle = env
                 .call_static_method(
                     &hooks_cls,
@@ -911,6 +952,7 @@ pub(crate) fn verify_hooks_install_restore(
                 backend: Weak::new(),
                 members: Weak::new(),
                 packets: None,
+                hooks: Weak::new(),
                 callback: Mutex::new(Callback::PreTick(Box::new(|| {}))),
                 errors: Mutex::new(VecDeque::new()),
                 state: Mutex::new(SubState {
@@ -1077,12 +1119,12 @@ impl Session {
             }
 
             let entry = SubEntry::new(
-                Vec::new(),
                 packet_kinds,
                 lifecycle.clone(),
                 &backend,
                 &members_arc,
                 packets,
+                &session_hooks,
                 callback,
             );
 
@@ -1495,6 +1537,7 @@ mod tests {
             backend: Arc::downgrade(&backend),
             members,
             packets: None,
+            hooks: Weak::new(),
             callback: Mutex::new(Callback::PreTick(Box::new(|| {}))),
             errors: Mutex::new(VecDeque::new()),
             state: Mutex::new(SubState {
@@ -1536,6 +1579,7 @@ mod tests {
             backend: Arc::downgrade(&backend),
             members: Weak::new(),
             packets: None,
+            hooks: Weak::new(),
             callback: Mutex::new(Callback::PreTick(Box::new(move || {
                 if let Some(sub) = sub_slot_cb.lock().unwrap().as_ref() {
                     sub.entry.mark_restored();
@@ -1557,5 +1601,43 @@ mod tests {
         entry.invoke(0.0);
         drop(guard);
         assert!(!entry.is_active());
+    }
+
+    #[test]
+    fn reentrant_callback_is_rejected_and_recorded() {
+        let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
+        let backend = Arc::new(Backend::Fake(
+            crate::session::tests::FakeBackend::new_for_tests(),
+        ));
+        let hooks = Arc::new(SessionHooks::default());
+        let entry = Arc::new(SubEntry {
+            active: AtomicBool::new(true),
+            targets: Mutex::new(vec![(100, HookTarget::Observe(ObserveKind::Tick))]),
+            packet_kinds: Vec::new(),
+            lifecycle,
+            backend: Arc::downgrade(&backend),
+            members: Weak::new(),
+            packets: None,
+            hooks: Arc::downgrade(&hooks),
+            callback: Mutex::new(Callback::PreTick(Box::new(|| {}))),
+            errors: Mutex::new(VecDeque::new()),
+            state: Mutex::new(SubState {
+                in_flight: 0,
+                running_thread: None,
+                restored: false,
+            }),
+            idle: Condvar::new(),
+        });
+        hooks.state.lock().unwrap().subs.push(entry.clone());
+
+        let outer = entry.enter_callback().expect("first entry succeeds");
+        assert!(entry.enter_callback().is_none());
+        let err = entry.take_error().expect("re-entry records error");
+        assert!(err.to_string().contains("re-entrant"));
+        drop(outer);
+
+        entry.mark_restored();
+        hooks.remove_restored(&entry);
+        assert!(hooks.state.lock().unwrap().subs.is_empty());
     }
 }

@@ -88,11 +88,12 @@ and retain the required resources for retry. Route a disconnect requested inside
 to the game loop after that callback has returned. Check the connection before replaying held
 packets and discard its queue when it closes.
 
-Regenerate the embedded timing classes with the Java 21 compiler.
+Regenerate the embedded hook and dispatch classes with the Java 21 compiler.
 
 ```powershell
-javac --patch-module java.base=src -g:none -d target/timing-java src/TimingTransform.java src/McBridgeTiming.java
-Copy-Item -LiteralPath 'target/timing-java/jdk/internal/org/objectweb/asm/commons/TimingTransform.class', 'target/timing-java/jdk/internal/org/objectweb/asm/commons/TimingTransform$Exit.class', 'target/timing-java/java/lang/McBridgeTiming.class' -Destination src
+javac --patch-module java.base=src --release 21 -g:none -d target/hook-java src/BridgeTransform.java src/McBridgeHooks.java src/McBridgeTiming.java
+javac --release 21 -g:none -d target/hook-java src/GameTask.java
+Copy-Item -LiteralPath 'target/hook-java/jdk/internal/org/objectweb/asm/commons/BridgeTransform.class', 'target/hook-java/jdk/internal/org/objectweb/asm/commons/BridgeTransform$HookAdvice.class', 'target/hook-java/jdk/internal/org/objectweb/asm/commons/BridgeTransform$Spec.class', 'target/hook-java/java/lang/McBridgeHooks.class', 'target/hook-java/java/lang/McBridgeTiming.class', 'target/hook-java/mcbridge/GameTask.class' -Destination src
 ```
 
 ## Validation

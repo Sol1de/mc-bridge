@@ -4,8 +4,8 @@ use crate::{
     mapped::Mapped,
 };
 use jvm_link::jni::{
-    objects::{JObject, JObjectArray},
-    signature::{JavaType, Primitive},
+    objects::{JObject, JObjectArray, JValue},
+    signature::{JavaType, Primitive, ReturnType},
 };
 
 /// Configurable keyboard and mouse bindings. Hotbar slots start at zero.
@@ -39,6 +39,25 @@ const KEYS: [(Key, &str); 11] = [
     (Key::SwapOffhand, "minecraft.options.key_swap_offhand"),
 ];
 const HOTBAR_SLOTS: u8 = 9;
+const GLFW_KEY_RANGES: &[std::ops::RangeInclusive<i32>] = &[
+    32..=32,
+    39..=39,
+    44..=57,
+    59..=59,
+    61..=61,
+    65..=93,
+    96..=96,
+    161..=162,
+    256..=269,
+    280..=284,
+    290..=314,
+    320..=336,
+    340..=348,
+];
+
+fn is_valid_glfw_key(code: i32) -> bool {
+    GLFW_KEY_RANGES.iter().any(|range| range.contains(&code))
+}
 
 impl Session {
     /// Returns the logical state of all supported bindings, including the nine hotbar slots.
@@ -83,18 +102,26 @@ impl Session {
                 let name = game.external_object(&kind, c"name", "()Ljava/lang/String;")?;
                 if game.string(name)? == "SCANCODE" {
                     // GLFW polls key tokens, so translate a platform scancode back to its token.
+                    let get_scancode = game
+                        .env
+                        .get_static_method_id(
+                            &glfw,
+                            jstr(c"glfwGetKeyScancode"),
+                            msig("(I)I").method_signature(),
+                        )
+                        .map_err(|error| map_local_jni_error(game.env, error))?;
                     let mut token = None;
-                    for candidate in 32..=348 {
-                        let scancode = game
-                            .env
-                            .call_static_method(
+                    for candidate in GLFW_KEY_RANGES.iter().flat_map(Clone::clone) {
+                        let scancode = unsafe {
+                            game.env.call_static_method_unchecked(
                                 &glfw,
-                                jstr(c"glfwGetKeyScancode"),
-                                msig("(I)I").method_signature(),
-                                &[candidate.into()],
+                                get_scancode,
+                                ReturnType::Primitive(Primitive::Int),
+                                &[JValue::Int(candidate).as_jni()],
                             )
-                            .and_then(|value| value.i())
-                            .map_err(|error| map_local_jni_error(game.env, error))?;
+                        }
+                        .and_then(|value| value.i())
+                        .map_err(|error| map_local_jni_error(game.env, error))?;
                         if scancode == code {
                             token = Some(candidate);
                             break;
@@ -104,7 +131,7 @@ impl Session {
                     code = token;
                 }
             }
-            if (is_mouse && code > 7) || (!is_mouse && !(32..=348).contains(&code)) {
+            if (is_mouse && code > 7) || (!is_mouse && !is_valid_glfw_key(code)) {
                 return Ok(false);
             }
             let window = game.call_object(client, "minecraft.client.get_window")?;
@@ -166,10 +193,7 @@ pub(crate) fn set_key(
 
 fn validate_key(key: Key) -> Result<()> {
     if matches!(key, Key::Hotbar(slot) if slot >= HOTBAR_SLOTS) {
-        return Err(BridgeError::InvalidArgument {
-            argument: "key",
-            reason: "hotbar slot must be in 0..=8",
-        });
+        return Err(BridgeError::invalid("key", "hotbar slot must be in 0..=8"));
     }
     Ok(())
 }
@@ -198,4 +222,24 @@ fn binding<'local>(
         .find(|(candidate, _)| *candidate == key)
         .expect("known binding");
     game.field_object(options, symbol)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_glfw_key;
+
+    #[test]
+    fn glfw_key_table_excludes_unassigned_codes() {
+        for valid in [32, 39, 44, 57, 65, 87, 93, 96, 161, 256, 290, 320, 348] {
+            assert!(is_valid_glfw_key(valid), "expected {valid} to be valid");
+        }
+        for invalid in [
+            -1, 0, 31, 33, 38, 40, 58, 60, 64, 94, 97, 255, 270, 339, 349,
+        ] {
+            assert!(
+                !is_valid_glfw_key(invalid),
+                "expected {invalid} to be invalid"
+            );
+        }
+    }
 }

@@ -1,5 +1,5 @@
 use crate::{
-    BridgeError, Result,
+    BridgeError, Result, Vec3,
     environment::{jstr, map_local_jni_error, msig},
     members::{ExpectedField, ExpectedMethod, MemberCache},
 };
@@ -203,6 +203,14 @@ impl<'local> Mapped<'_, 'local> {
         let result = value.try_to_string(self.env);
         self.env.delete_local_ref(value);
         result.map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn vec3(&mut self, object: &JObject<'_>) -> Result<Vec3> {
+        Ok(Vec3 {
+            x: self.field_double(object, "minecraft.vec3.x")?,
+            y: self.field_double(object, "minecraft.vec3.y")?,
+            z: self.field_double(object, "minecraft.vec3.z")?,
+        })
     }
 
     pub(crate) fn external_object(

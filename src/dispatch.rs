@@ -239,6 +239,19 @@ impl Dispatcher {
         }
         Ok(())
     }
+
+    pub(crate) fn clear_task_class(&self, backend: &Backend) {
+        let mut slot = self
+            .task_class
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_some() {
+            let _ = backend.with_env(|_| {
+                slot.take();
+                Ok(())
+            });
+        }
+    }
 }
 
 struct Pending(i64);

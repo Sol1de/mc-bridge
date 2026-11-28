@@ -38,6 +38,12 @@ pub enum BridgeError {
     Jvm { message: String },
 }
 
+impl BridgeError {
+    pub(crate) const fn invalid(argument: &'static str, reason: &'static str) -> Self {
+        Self::InvalidArgument { argument, reason }
+    }
+}
+
 impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

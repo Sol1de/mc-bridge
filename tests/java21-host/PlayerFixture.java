@@ -139,10 +139,27 @@ final class PlayerFixture {
             package org.lwjgl.glfw;
             import net.minecraft.client.Minecraft;
             public class GLFW {
+                private static boolean isValidKey(int key) {
+                    return key == 32 || key == 39 || (key >= 44 && key <= 57) || key == 59 || key == 61
+                            || (key >= 65 && key <= 93) || key == 96 || (key >= 161 && key <= 162)
+                            || (key >= 256 && key <= 269) || (key >= 280 && key <= 284)
+                            || (key >= 290 && key <= 314) || (key >= 320 && key <= 336)
+                            || (key >= 340 && key <= 348);
+                }
                 public static int glfwGetMouseButton(long window, int button) {
                     Minecraft.onGameThread();
                     if (window != 123 || button != 0) throw new AssertionError("wrong GLFW arguments");
                     return 1;
+                }
+                public static int glfwGetKey(long window, int key) {
+                    Minecraft.onGameThread();
+                    if (window != 123 || !isValidKey(key)) throw new AssertionError("invalid GLFW key: " + key);
+                    return (key == 87 || key == 69) ? 1 : 0;
+                }
+                public static int glfwGetKeyScancode(int key) {
+                    Minecraft.onGameThread();
+                    if (!isValidKey(key)) throw new AssertionError("invalid GLFW scancode key: " + key);
+                    return key == 69 ? 18 : -1;
                 }
             }
             """),
@@ -868,11 +885,14 @@ final class PlayerFixture {
             """),
         Map.entry("net/minecraft/client/Options", """
             package net.minecraft.client;
+            import com.mojang.blaze3d.platform.InputConstants;
             public class Options {
                 public final KeyMapping keyAttack = new KeyMapping();
-                public final KeyMapping keyUse = new KeyMapping(), keyUp = new KeyMapping(),
+                public final KeyMapping keyUse = new KeyMapping(),
+                        keyUp = new KeyMapping(new InputConstants.Key(InputConstants.Type.KEYSYM, 87)),
                         keyDown = new KeyMapping(), keyLeft = new KeyMapping(), keyRight = new KeyMapping(),
-                        keyJump = new KeyMapping(), keySprint = new KeyMapping(), keyDrop = new KeyMapping(),
+                        keyJump = new KeyMapping(), keySprint = new KeyMapping(),
+                        keyDrop = new KeyMapping(new InputConstants.Key(InputConstants.Type.SCANCODE, 18)),
                         keySwapOffhand = new KeyMapping();
                 public final KeyMapping[] keyHotbarSlots = java.util.stream.Stream.generate(KeyMapping::new)
                         .limit(9).toArray(KeyMapping[]::new);
@@ -893,7 +913,9 @@ final class PlayerFixture {
             public class KeyMapping {
                 public boolean isDown;
                 public int clickCount;
-                private final InputConstants.Key key = new InputConstants.Key(InputConstants.Type.MOUSE, 0);
+                private final InputConstants.Key key;
+                public KeyMapping() { this(new InputConstants.Key(InputConstants.Type.MOUSE, 0)); }
+                public KeyMapping(InputConstants.Key key) { this.key = key; }
                 // Like Forge: the getter is gated by a key conflict context that is never active here.
                 public boolean isDown() { Minecraft.onGameThread(); return false; }
                 public void setDown(boolean pressed) { Minecraft.onGameThread(); isDown = pressed; }

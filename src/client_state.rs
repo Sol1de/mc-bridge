@@ -82,11 +82,7 @@ impl Session {
                 rendered_fov
             };
             Ok(Camera {
-                position: Vec3 {
-                    x: game.field_double(&position, "minecraft.vec3.x")?,
-                    y: game.field_double(&position, "minecraft.vec3.y")?,
-                    z: game.field_double(&position, "minecraft.vec3.z")?,
-                },
+                position: game.vec3(&position)?,
                 rotation: Rotation {
                     yaw: game.call_float(&camera, "minecraft.camera.get_y_rot")?,
                     pitch: game.call_float(&camera, "minecraft.camera.get_x_rot")?,
@@ -136,7 +132,7 @@ impl Session {
     /// Sets the client-side base value of an existing local player attribute.
     pub fn set_attribute(&self, id: impl Into<String>, base: f64) -> Result<Option<()>> {
         if !base.is_finite() {
-            return Err(invalid("base", "must be finite"));
+            return Err(BridgeError::invalid("base", "must be finite"));
         }
         let id = id.into();
         self.with_player(move |game, _, player| {
@@ -157,7 +153,7 @@ impl Session {
             if updated {
                 Ok(())
             } else {
-                Err(invalid("id", "unknown attribute"))
+                Err(BridgeError::invalid("id", "unknown attribute"))
             }
         })
     }
@@ -200,7 +196,7 @@ impl Session {
 
     fn set_client_delay(&self, field: &'static str, ticks: i32) -> Result<()> {
         if ticks < 0 {
-            return Err(invalid("ticks", "must be non-negative"));
+            return Err(BridgeError::invalid("ticks", "must be non-negative"));
         }
         self.with_game_thread(move |env, members, client| {
             Mapped { env, members }.write_fields(client, Primitive::Int, [(field, ticks.into())])
@@ -287,7 +283,10 @@ impl Session {
     /// Sets gamma in memory, bypassing the game's range check.
     pub fn set_gamma(&self, gamma: f64) -> Result<()> {
         if !gamma.is_finite() || gamma < 0.0 {
-            return Err(invalid("gamma", "must be finite and non-negative"));
+            return Err(BridgeError::invalid(
+                "gamma",
+                "must be finite and non-negative",
+            ));
         }
         self.with_game_thread(move |env, members, client| {
             let mut game = Mapped { env, members };
@@ -365,7 +364,7 @@ fn tick_timing(scale: f32) -> Result<(f32, f32)> {
     let ms = BASE_MS_PER_TICK / scale;
     let rate = BASE_TICK_RATE * scale;
     if scale <= 0.0 || !ms.is_finite() || !rate.is_finite() {
-        return Err(invalid(
+        return Err(BridgeError::invalid(
             "scale",
             "must produce a positive, finite tick interval and rate",
         ));
@@ -378,20 +377,16 @@ fn chat_payload(message: &str) -> Result<(&'static str, usize)> {
         || message.encode_utf16().count() > 256
         || message.chars().any(char::is_control)
     {
-        return Err(invalid(
+        return Err(BridgeError::invalid(
             "message",
             "must contain 1 to 256 UTF-16 units without control characters",
         ));
     }
     match message.strip_prefix('/') {
-        Some("") => Err(invalid("message", "command must not be empty")),
+        Some("") => Err(BridgeError::invalid("message", "command must not be empty")),
         Some(_) => Ok(("minecraft.client_packet_listener.send_command", 1)),
         None => Ok(("minecraft.client_packet_listener.send_chat", 0)),
     }
-}
-
-fn invalid(argument: &'static str, reason: &'static str) -> BridgeError {
-    BridgeError::InvalidArgument { argument, reason }
 }
 
 #[cfg(test)]

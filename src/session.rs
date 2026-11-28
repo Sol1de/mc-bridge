@@ -5,10 +5,7 @@ use crate::packets::{SessionPackets, release_all_on_disconnect};
 use crate::timing_hooks::TimingHooks;
 use crate::world::WorldCache;
 use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
-use jvm_link::jni::{
-    self, Env,
-    objects::{JClass, JObject},
-};
+use jvm_link::jni::{self, Env, objects::JObject};
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::ThreadId,
@@ -132,13 +129,14 @@ impl SessionContext {
 /// Owned Minecraft session backed by a borrowed `jvm-link` connection.
 pub struct Session {
     pub(crate) lifecycle: Arc<LifecycleControl>,
-    pub(crate) backend: Arc<Backend>,
     context: SessionContext,
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) world_cache: Arc<Mutex<WorldCache>>,
     pub(crate) timing_hooks: Arc<TimingHooks>,
     pub(crate) hooks: Arc<SessionHooks>,
     pub(crate) packets: Arc<SessionPackets>,
+    // Last field so `jvm_link::Connection` drops after every field holding JNI refs.
+    pub(crate) backend: Arc<Backend>,
 }
 
 pub(crate) struct LifecycleControl {
@@ -462,7 +460,6 @@ impl Session {
     }
 
     /// Runs a crate-internal JNI operation with access to this session's [`MemberCache`].
-    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
     pub(crate) fn with_members<T>(
         &self,
         operation: impl for<'local> FnOnce(&mut Env<'local>, &MemberCache) -> Result<T>,
@@ -472,47 +469,6 @@ impl Session {
             return Err(BridgeError::Disconnected);
         };
         self.backend.with_env(|env| Ok(operation(env, members)))?
-    }
-
-    /// Invalidates cached class globals and member IDs for this session while keeping it connected.
-    #[allow(dead_code)] // Used by cache invalidation paths and the Java 21 technical host.
-    pub(crate) fn invalidate_member_cache(&self) -> Result<()> {
-        self.with_members(|env, members| members.invalidate_in_env(env))
-    }
-
-    /// Runs a crate-internal JNI operation with a local reference to the discovered game
-    /// `ClassLoader`, usable from both Java and native threads.
-    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
-    pub(crate) fn with_game_class_loader<T>(
-        &self,
-        operation: impl for<'local> FnOnce(&mut Env<'local>, &JObject<'local>) -> jvm_link::Result<T>,
-    ) -> Result<T> {
-        self.with_members(|env, members| {
-            let local_loader = members.local_class_loader(env)?;
-            let result = operation(env, &local_loader);
-            env.delete_local_ref(local_loader);
-            match result {
-                Ok(value) => Ok(value),
-                Err(jvm_link::Error::Operation(jni_err)) => {
-                    Err(environment::map_local_jni_error(env, jni_err))
-                }
-                Err(other) => Err(map_jvm_error(other)),
-            }
-        })
-    }
-
-    /// Loads a class by slash-separated JVM internal name through the discovered game
-    /// classloader inside a JNI scope (works from unattached native threads).
-    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
-    pub(crate) fn with_loaded_class<T>(
-        &self,
-        internal_name: &str,
-        operation: impl for<'local> FnOnce(&mut Env<'local>, JClass<'local>) -> jvm_link::Result<T>,
-    ) -> Result<T> {
-        self.with_game_class_loader(|env, loader| {
-            let cls = environment::load_class(env, loader, internal_name)?;
-            operation(env, cls)
-        })
     }
 
     pub(crate) fn admit(&self) -> Result<OperationGuard> {
@@ -569,6 +525,7 @@ impl Drop for Session {
             armed: true,
         };
         let _ = guard.resources.release_best_effort(guard.backend);
+        self.dispatcher.clear_task_class(guard.backend);
         guard.armed = false;
         guard.backend.close_on_drop();
     }

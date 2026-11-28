@@ -37,6 +37,8 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkActions(
         session.set_key(Key::Attack, true).unwrap();
         assert!(session.input().unwrap().contains(&(Key::Attack, true)));
         assert!(session.physical_key(Key::Attack).unwrap());
+        assert!(session.physical_key(Key::Forward).unwrap());
+        assert!(session.physical_key(Key::Drop).unwrap());
         session.set_key(Key::Attack, false).unwrap();
         assert!(session.physical_key(Key::Attack).unwrap());
         assert!(session.input().unwrap().contains(&(Key::Attack, false)));
@@ -153,7 +155,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkTiming(
     client: jclass,
 ) -> jboolean {
     std::panic::catch_unwind(|| {
-        let session = unsafe { Bridge::connect() }.unwrap();
+        let session = Arc::new(unsafe { Bridge::connect() }.unwrap());
         let other = unsafe { Bridge::connect() }.unwrap();
         session.set_tick_scale(2.0).unwrap();
         assert_eq!(session.camera().unwrap().unwrap().fov_degrees, 90.0);
@@ -598,7 +600,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkPackets(
             .unwrap()
         };
 
-        let session = unsafe { Bridge::connect() }.unwrap();
+        let session = Arc::new(unsafe { Bridge::connect() }.unwrap());
         assert!(matches!(
             session.subscribe_packets(&[], |_| PacketDecision::Pass),
             Err(BridgeError::InvalidArgument { argument: "kinds", .. })
@@ -899,6 +901,127 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkPackets(
         call_pkt(7);
         assert_eq!(take_trace(&session), "body:send:4:0:false");
         assert!(seen.lock().unwrap().is_empty());
+
+        // 9b. Multi-subscriber precedence (Drop > Hold), mutation chaining + invalid rollback,
+        // remaining-subscriber hold retention, self-unsubscribe+Hold pass-through, and re-entrant
+        // callback non-deadlock.
+        let sub_a_decision = Arc::new(Mutex::new(PacketDecision::Hold));
+        let sub_a_dec_cb = sub_a_decision.clone();
+        let sub_a = session
+            .subscribe_packets(&[PacketKind::MovePlayer], move |event| {
+                if let PacketEvent::MovePlayer {
+                    position: Some(pos),
+                    ..
+                } = event
+                {
+                    pos.x += 1.0;
+                }
+                *sub_a_dec_cb.lock().unwrap()
+            })
+            .unwrap();
+        let sub_b_invalid = Arc::new(Mutex::new(false));
+        let sub_b_invalid_cb = sub_b_invalid.clone();
+        let sub_b_decision = Arc::new(Mutex::new(PacketDecision::Drop));
+        let sub_b_dec_cb = sub_b_decision.clone();
+        let sub_b = session
+            .subscribe_packets(&[PacketKind::MovePlayer], move |event| {
+                if let PacketEvent::MovePlayer {
+                    position: Some(pos),
+                    ..
+                } = event
+                {
+                    if *sub_b_invalid_cb.lock().unwrap() {
+                        pos.x = f64::NAN;
+                    } else {
+                        pos.x += 2.0;
+                    }
+                }
+                *sub_b_dec_cb.lock().unwrap()
+            })
+            .unwrap();
+
+        // Drop beats Hold.
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "");
+        session.release_held(PacketKind::MovePlayer).unwrap();
+        assert_eq!(take_trace(&session), "");
+
+        // Chained mutations apply in order (4 + 1 + 2 = 7); invalid second mutation falls back to unchanged packet (4).
+        *sub_a_decision.lock().unwrap() = PacketDecision::Pass;
+        *sub_b_decision.lock().unwrap() = PacketDecision::Pass;
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "body:send:7:0:false");
+        *sub_b_invalid.lock().unwrap() = true;
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "body:send:4:0:false");
+        assert!(matches!(
+            sub_b.take_error(),
+            Some(BridgeError::InvalidArgument { .. })
+        ));
+        *sub_b_invalid.lock().unwrap() = false;
+
+        // Unsubscribing one subscriber keeps held packets while the second subscriber is still active.
+        *sub_a_decision.lock().unwrap() = PacketDecision::Hold;
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "");
+        sub_a.unsubscribe().unwrap();
+        assert_eq!(take_trace(&session), "");
+        sub_b.unsubscribe().unwrap();
+        assert_eq!(take_trace(&session), "body:send:7:0:false");
+
+        // Self-unsubscribing inside a callback and returning Hold must pass the packet through.
+        let self_hold_slot: Arc<Mutex<Option<mc_bridge::Subscription>>> =
+            Arc::new(Mutex::new(None));
+        let self_hold_cb = self_hold_slot.clone();
+        *self_hold_slot.lock().unwrap() = Some(
+            session
+                .subscribe_packets(&[PacketKind::MovePlayer], move |_| {
+                    if let Some(s) = self_hold_cb.lock().unwrap().as_ref() {
+                        s.unsubscribe().unwrap();
+                    }
+                    PacketDecision::Hold
+                })
+                .unwrap(),
+        );
+        call_pkt(7);
+        assert_eq!(take_trace(&session), "body:send:4:0:false");
+        drop(self_hold_slot);
+
+        // Re-entering a packet callback on the same thread (via release_held triggering nested send)
+        // must not deadlock and must record an error on the subscription.
+        let s_reenter = session.clone();
+        let reenter_step = Arc::new(AtomicUsize::new(0));
+        let reenter_step_cb = reenter_step.clone();
+        let reenter_sub = session
+            .subscribe_packets(&[PacketKind::MovePlayer], move |event| {
+                let step = reenter_step_cb.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    if let PacketEvent::MovePlayer {
+                        position: Some(pos),
+                        ..
+                    } = event
+                    {
+                        pos.x = 12.0;
+                    }
+                    return PacketDecision::Hold;
+                }
+                if step == 1 {
+                    s_reenter.release_held(PacketKind::MovePlayer).unwrap();
+                }
+                PacketDecision::Pass
+            })
+            .unwrap();
+        call_pkt(7); // step 0: holds mp with x=12.0
+        call_pkt(7); // step 1: calls release_held -> replays x=12.0 -> nested send(7.0) -> re-entry rejected!
+        assert_eq!(
+            take_trace(&session),
+            "body:send:12:0:false,body:send:7:0:false,body:send:4:0:false"
+        );
+        let reenter_err = reenter_sub
+            .take_error()
+            .expect("re-entrant packet callback must record error");
+        assert!(reenter_err.to_string().contains("re-entrant"));
+        reenter_sub.unsubscribe().unwrap();
 
         // 10. Session::disconnect() releases any remaining held packets and restores hooks.
         let sub2 = session
