@@ -12,5 +12,9 @@ doctest = false
 [dependencies]
 mc-bridge = { path = "../.." }
 jvm-link = "0.2.0"
-mc-mappings = "0.1.0"
+mc-mappings = "0.1.1"
 jni = { version = "=0.22.4", default-features = false }
+
+# shortcut: local mc-mappings 0.1.1 (data_version 3, KeyMapping.isDown field) until it is published on crates.io; drop this then.
+[patch.crates-io]
+mc-mappings = { path = "../../../mc_mappings" }

@@ -1363,8 +1363,8 @@ mod tests {
     fn audit_all_spec_symbols_resolve_across_all_ten_matrix_configurations() {
         let ds = dataset().expect("dataset loads");
         assert!(
-            ds.data_version.get() >= 2,
-            "expected mc-mappings data_version >= 2, got {}",
+            ds.data_version.get() >= 3,
+            "expected mc-mappings data_version >= 3, got {}",
             ds.data_version.get()
         );
 
@@ -1467,8 +1467,8 @@ mod tests {
                 }
             }
         }
-        // 89 fields - 1 versioned (fall_distance) + 167 common methods - 4 versioned = 251
-        assert_eq!(spec_common_members, 251);
+        // 90 fields - 1 versioned (fall_distance) + 167 common methods - 4 versioned = 252
+        assert_eq!(spec_common_members, 252);
 
         // Verify Lunar + Forge and unsupported versions remain rejected.
         for v in ["1.21", "1.21.11"] {
@@ -1549,11 +1549,11 @@ mod tests {
             // Expected per-version counts from spec/integration/symbols.md.
             match version {
                 "1.21" => {
-                    assert_eq!((classes, fields, methods), (77, 89, 175));
+                    assert_eq!((classes, fields, methods), (77, 90, 175));
                     assert_eq!(absent_scoped, 12); // 2 classes + 10 methods (1.21.11-only)
                 }
                 "1.21.11" => {
-                    assert_eq!((classes, fields, methods), (79, 89, 177));
+                    assert_eq!((classes, fields, methods), (79, 90, 177));
                     assert_eq!(absent_scoped, 8); // 8 methods (1.21-only)
                 }
                 other => panic!("unexpected version {other}"),

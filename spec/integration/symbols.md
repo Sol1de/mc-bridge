@@ -1,7 +1,7 @@
 # mc-mappings symbols
 
 Checked on 2026-11-11 against the generated mappings of all ten configurations (standard and
-Lunar), with the mc-mappings export and audit. mc-mappings `data_version` 2 (`schema_version` 2)
+Lunar), with the mc-mappings export and audit. mc-mappings `data_version` 3 (`schema_version` 2)
 provides all of them; their Mojang names and types are the generator input
 `mc_mappings_generator/consumers/mc_mappings/catalog-v1.json`.
 
@@ -10,12 +10,12 @@ provides all of them; their Mojang names and types are the generator input
 | Group | Classes | Fields | Methods |
 | --- | --- | --- | --- |
 | mc-mappings `data_version` 1 (before this revision) | 19 | 13 | 36 |
-| Added, common to every configuration (verified) | 58 | 75 | 127 |
+| Added, common to every configuration (verified) | 58 | 76 | 127 |
 | Added, same symbol with a version-specific type | 0 | 1 | 4 |
 | Added, 1.21 only | 0 | 0 | 8 |
 | Added, 1.21.11 only | 2 | 0 | 10 |
-| **Total per 1.21 profile** | **77** | **89** | **175** |
-| **Total per 1.21.11 profile** | **79** | **89** | **177** |
+| **Total per 1.21 profile** | **77** | **90** | **175** |
+| **Total per 1.21.11 profile** | **79** | **90** | **177** |
 
 ## Version-dependent symbols
 
@@ -104,7 +104,7 @@ symbol keeps its id. Classes without members are declaring or parameter classes.
 | `minecraft.attribute_instance` | `world/entity/ai/attributes/AttributeInstance` | `getAttribute()`, `getBaseValue()`, `getValue()`, `setBaseValue()` |
 | `minecraft.client_packet_listener` | `client/multiplayer/ClientPacketListener` | `getOnlinePlayers()`, `sendChat()`, `sendCommand()`, `send()`, `handleSetEntityMotion()`, `handleTeleportEntity()`, `handleMoveEntity()` |
 | `minecraft.player_info` | `client/multiplayer/PlayerInfo` | `getProfile()`, `getLatency()`, `getGameMode()`, `getTabListDisplayName()` |
-| `minecraft.key_mapping` | `client/KeyMapping` | `clickCount`, `key`, `isDown()`, `setDown()` |
+| `minecraft.key_mapping` | `client/KeyMapping` | `clickCount`, `isDown`, `key`, `isDown()`, `setDown()` |
 | `minecraft.input_constants_key` | `blaze3d/platform/InputConstants$Key` | `getValue()`, `getType()` |
 | `minecraft.input_constants_type` | `blaze3d/platform/InputConstants$Type` | `MOUSE` |
 | `minecraft.window` | `blaze3d/platform/Window` | `getWindow()`→`handle()` |

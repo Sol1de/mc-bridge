@@ -635,7 +635,7 @@ final class PlayerFixture {
                             || INSTANCE.mouseHandler.accumulatedDX != 9
                             || INSTANCE.mouseHandler.accumulatedDY != 7
                             || INSTANCE.mouseHandler.turns != 1
-                            || INSTANCE.options.keyShift.down || player.respawned)) {
+                            || INSTANCE.options.keyShift.isDown || player.respawned)) {
                         throw new AssertionError("incorrect mutation or lost queued mouse input");
                     }
                     if (stage == 3 && !player.respawned) throw new AssertionError("respawn not called");
@@ -882,7 +882,7 @@ final class PlayerFixture {
                 public OptionInstance<Integer> fov() { return new OptionInstance<>(80); }
                 public final KeyMapping keyShift = new KeyMapping() {
                     @Override public void setDown(boolean pressed) {
-                        if (pressed) super.setDown(!down);
+                        if (pressed) super.setDown(!isDown);
                     }
                 };
             }
@@ -891,11 +891,12 @@ final class PlayerFixture {
             package net.minecraft.client;
             import com.mojang.blaze3d.platform.InputConstants;
             public class KeyMapping {
-                public boolean down;
+                public boolean isDown;
                 public int clickCount;
                 private final InputConstants.Key key = new InputConstants.Key(InputConstants.Type.MOUSE, 0);
-                public boolean isDown() { Minecraft.onGameThread(); return down; }
-                public void setDown(boolean pressed) { Minecraft.onGameThread(); down = pressed; }
+                // Like Forge: the getter is gated by a key conflict context that is never active here.
+                public boolean isDown() { Minecraft.onGameThread(); return false; }
+                public void setDown(boolean pressed) { Minecraft.onGameThread(); isDown = pressed; }
             }
             """),
         Map.entry("net/minecraft/client/player/LocalPlayer", """
@@ -1056,7 +1057,7 @@ final class PlayerFixture {
                 public void setOnGround(boolean flag) { Minecraft.onGameThread(); grounded = flag; }
                 public boolean onGround() { return grounded; }
                 public boolean isAlive() { return true; }
-                public boolean isShiftKeyDown() { return Minecraft.getInstance().options.keyShift.down; }
+                public boolean isShiftKeyDown() { return Minecraft.getInstance().options.keyShift.isDown; }
                 public void setSprinting(boolean flag) { throw new AssertionError("expected LocalPlayer override"); }
                 public boolean isSprinting() { return sprinting; }
                 public boolean isSwimming() { return true; }

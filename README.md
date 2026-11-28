@@ -4,7 +4,7 @@ Minecraft façade for native code running inside the game's JVM (Windows x64, Ja
 [jvm-link](https://github.com/Sol1de/jvm-link) and [mc-mappings](https://github.com/Sol1de/mc-mappings).
 
 The façade includes session bootstrap, game-thread dispatch, player, world, inventory, actions,
-input and client-state APIs. mc-mappings `data_version` 2 provides the catalog symbols.
+input and client-state APIs. mc-mappings `data_version` 3 provides the catalog symbols.
 
 The Java 21 technical host exercises both Minecraft versions with isolated fixtures. Run it with
 `tests/java21-host/run.ps1 -JavaHome <JDK 21 path>`.

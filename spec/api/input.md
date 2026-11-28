@@ -10,11 +10,13 @@
 
 ### `input() -> Vec<(Key, bool)>`
 
-Logical state of every `Key` binding (`KeyMapping.isDown`).
+Logical state of every `Key` binding: the `KeyMapping.isDown` field, as written by `set_key`. Not
+the `isDown()` method, which Forge gates on the key conflict context (false on screens for in-game
+keys).
 
 - **Out of world:** works on any screen
 - **Criteria:** reflects `set_key`
-- **Symbols:** `client.options`, `options.key_*`, `key_mapping.is_down`
+- **Symbols:** `client.options`, `options.key_*`, `key_mapping.down`
 
 ### `physical_key(Key) -> bool`
 

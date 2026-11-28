@@ -54,7 +54,8 @@ impl Session {
                         let binding = binding(game, &options, key)?;
                         Ok((
                             key,
-                            game.call_bool(&binding, "minecraft.key_mapping.is_down")?,
+                            // The field, not isDown(): Forge gates the method on the key conflict context.
+                            game.field_bool(&binding, "minecraft.key_mapping.down")?,
                         ))
                     })
                 })
