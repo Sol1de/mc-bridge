@@ -587,17 +587,24 @@ public final class HookHost {
 
         private void verifyCadence() throws Exception {
             int previousTicks = onGame(() -> ticks);
+            long start = System.nanoTime();
             var ticking = loop.scheduleAtFixedRate(() -> call("tick", client), 0, 50, TimeUnit.MILLISECONDS);
             try {
                 Thread.sleep(1100);
+                long submitted = System.nanoTime();
+                long[] counted = new long[1];
                 int count = onGame(() -> {
+                    counted[0] = System.nanoTime();
                     int observed = trace.size();
                     check(observed == ticks - previousTicks && trace.stream().allMatch("tick"::equals),
                             "one event per title-screen tick");
                     trace.clear();
                     return observed;
                 });
-                check(Math.abs(count - 22) <= 1, "fixture expected 20 ticks/s, got " + count + " in 1.1 s");
+                // A loaded machine oversleeps; fixed-rate scheduling still runs one tick per elapsed 50 ms slot.
+                long min = (submitted - start) / 50_000_000L, max = (counted[0] - start) / 50_000_000L + 2;
+                check(count >= min && count <= max, "fixture expected 20 ticks/s, got " + count + " ticks in "
+                        + (counted[0] - start) / 1_000_000L + " ms (expected " + min + ".." + max + ")");
             } finally {
                 ticking.cancel(false);
             }
