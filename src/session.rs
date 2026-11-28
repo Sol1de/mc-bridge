@@ -1,7 +1,7 @@
-use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
 use crate::dispatch::Dispatcher;
-use crate::world::WorldCache;
 use crate::timing_hooks::TimingHooks;
+use crate::world::WorldCache;
+use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
 use jvm_link::jni::{
     self, Env,
     objects::{JClass, JObject},
@@ -79,7 +79,10 @@ pub(crate) struct SessionContext {
 }
 
 impl SessionContext {
-    fn from_detected(detected: environment::DetectedSession, resources: &mut InitResources) -> Self {
+    fn from_detected(
+        detected: environment::DetectedSession,
+        resources: &mut InitResources,
+    ) -> Self {
         let members = Arc::new(MemberCache::new(
             detected.selection,
             detected.game_class_loader,
@@ -196,8 +199,9 @@ impl Session {
             let world_cache = world_cache.clone();
             resources.push(move |backend| {
                 backend.with_env(|_| {
-                    *world_cache.lock().unwrap_or_else(|error| error.into_inner()) =
-                        WorldCache::default();
+                    *world_cache
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = WorldCache::default();
                     Ok(())
                 })
             });
@@ -254,12 +258,20 @@ impl Session {
 
     pub(crate) fn with_game_thread<T: Send + 'static>(
         &self,
-        operation: impl for<'local> FnOnce(&mut Env<'local>, &MemberCache, &JObject<'local>) -> Result<T>
-            + Send
-            + 'static,
+        operation: impl for<'local> FnOnce(
+            &mut Env<'local>,
+            &MemberCache,
+            &JObject<'local>,
+        ) -> Result<T>
+        + Send
+        + 'static,
     ) -> Result<T> {
         let _guard = self.admit()?;
-        let members = self.context.members.as_ref().ok_or(BridgeError::Disconnected)?;
+        let members = self
+            .context
+            .members
+            .as_ref()
+            .ok_or(BridgeError::Disconnected)?;
         self.dispatcher.run(&self.backend, members, operation)
     }
 
@@ -693,18 +705,19 @@ mod tests {
         let e1 = events.clone();
         let e2 = events.clone();
 
-        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-            r.push(move |_| {
-                e1.lock().unwrap().push("release_1");
-                Ok(())
-            });
-            r.push(move |_| {
-                e2.lock().unwrap().push("release_2");
-                Ok(())
-            });
-            Ok(SessionContext::fake())
-        })
-        .unwrap();
+        let session =
+            Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
+                });
+                r.push(move |_| {
+                    e2.lock().unwrap().push("release_2");
+                    Ok(())
+                });
+                Ok(SessionContext::fake())
+            })
+            .unwrap();
 
         assert_eq!(session.state(), SessionState::Connected);
         assert!(session.is_connected());
@@ -737,20 +750,21 @@ mod tests {
         let e1 = events.clone();
         let e2 = events.clone();
 
-        let result = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-            r.push(move |_| {
-                e1.lock().unwrap().push("release_1");
-                Ok(())
+        let result =
+            Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
+                });
+                r.push(move |_| {
+                    e2.lock().unwrap().push("release_2");
+                    Ok(())
+                });
+                Err(BridgeError::Java {
+                    class: "java.lang.ClassNotFoundException".to_owned(),
+                    message: Some("net.minecraft.client.Minecraft".to_owned()),
+                })
             });
-            r.push(move |_| {
-                e2.lock().unwrap().push("release_2");
-                Ok(())
-            });
-            Err(BridgeError::Java {
-                class: "java.lang.ClassNotFoundException".to_owned(),
-                message: Some("net.minecraft.client.Minecraft".to_owned()),
-            })
-        });
 
         assert!(matches!(
             result,
@@ -769,18 +783,17 @@ mod tests {
         let e2 = events.clone();
 
         let panicked = std::panic::catch_unwind(|| {
-            let _ =
-                Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-                    r.push(move |_| {
-                        e1.lock().unwrap().push("release_1");
-                        Ok(())
-                    });
-                    r.push(move |_| {
-                        e2.lock().unwrap().push("release_2");
-                        Ok(())
-                    });
-                    panic!("unexpected init panic");
+            let _ = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
                 });
+                r.push(move |_| {
+                    e2.lock().unwrap().push("release_2");
+                    Ok(())
+                });
+                panic!("unexpected init panic");
+            });
         });
 
         assert!(panicked.is_err());
@@ -860,14 +873,15 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let e1 = events.clone();
 
-        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-            r.push(move |_| {
-                e1.lock().unwrap().push("release_1");
-                Ok(())
-            });
-            Ok(SessionContext::fake())
-        })
-        .unwrap();
+        let session =
+            Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
+                });
+                Ok(SessionContext::fake())
+            })
+            .unwrap();
 
         let active = session.admit().unwrap();
         assert!(matches!(session.disconnect(), Err(BridgeError::Jvm { .. })));
@@ -891,14 +905,15 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let e1 = events.clone();
 
-        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-            r.push(move |_| {
-                e1.lock().unwrap().push("release_1");
-                Ok(())
-            });
-            Ok(SessionContext::fake())
-        })
-        .unwrap();
+        let session =
+            Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
+                });
+                Ok(SessionContext::fake())
+            })
+            .unwrap();
 
         let entered = Arc::new(Barrier::new(2));
         let b_entered = entered.clone();
@@ -923,14 +938,15 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let e1 = events.clone();
 
-        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-            r.push(move |_| {
-                e1.lock().unwrap().push("release_1");
-                Ok(())
-            });
-            Ok(SessionContext::fake())
-        })
-        .unwrap();
+        let session =
+            Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
+                });
+                Ok(SessionContext::fake())
+            })
+            .unwrap();
 
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
@@ -975,16 +991,17 @@ mod tests {
         let b_entered = entered.clone();
         let b_proceed = proceed.clone();
 
-        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-            r.push(move |_| {
-                b_entered.wait();
-                b_proceed.wait();
-                e_release.lock().unwrap().push("release_done");
-                Ok(())
-            });
-            Ok(SessionContext::fake())
-        })
-        .unwrap();
+        let session =
+            Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    b_entered.wait();
+                    b_proceed.wait();
+                    e_release.lock().unwrap().push("release_done");
+                    Ok(())
+                });
+                Ok(SessionContext::fake())
+            })
+            .unwrap();
 
         std::thread::scope(|threads| {
             let s = &session;
@@ -1010,25 +1027,26 @@ mod tests {
         let e2 = events.clone();
         let mut fail_once = true;
 
-        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-            r.push(move |_| {
-                e1.lock().unwrap().push("release_1");
-                Ok(())
-            });
-            r.push(move |_| {
-                if fail_once {
-                    fail_once = false;
-                    e2.lock().unwrap().push("release_2_err");
-                    return Err(BridgeError::Jvm {
-                        message: "transient release failure".to_owned(),
-                    });
-                }
-                e2.lock().unwrap().push("release_2_ok");
-                Ok(())
-            });
-            Ok(SessionContext::fake())
-        })
-        .unwrap();
+        let session =
+            Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
+                });
+                r.push(move |_| {
+                    if fail_once {
+                        fail_once = false;
+                        e2.lock().unwrap().push("release_2_err");
+                        return Err(BridgeError::Jvm {
+                            message: "transient release failure".to_owned(),
+                        });
+                    }
+                    e2.lock().unwrap().push("release_2_ok");
+                    Ok(())
+                });
+                Ok(SessionContext::fake())
+            })
+            .unwrap();
 
         assert!(matches!(session.disconnect(), Err(BridgeError::Jvm { .. })));
         assert_eq!(session.state(), SessionState::Disconnecting);
@@ -1158,15 +1176,16 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let e1 = events.clone();
 
-        let session = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-            r.push(move |_| {
-                e1.lock().unwrap().push("release_1");
-                Ok(())
-            });
-            r.push(|_| panic!("cleanup 2 panicked"));
-            Ok(SessionContext::fake())
-        })
-        .unwrap();
+        let session =
+            Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
+                });
+                r.push(|_| panic!("cleanup 2 panicked"));
+                Ok(SessionContext::fake())
+            })
+            .unwrap();
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = session.disconnect();
@@ -1186,17 +1205,16 @@ mod tests {
         let e1 = events.clone();
 
         let panicked = std::panic::catch_unwind(|| {
-            let _ =
-                Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
-                    r.push(move |_| {
-                        e1.lock().unwrap().push("release_1");
-                        Ok(())
-                    });
-                    r.push(|_| panic!("cleanup 2 panicked"));
-                    Err(BridgeError::Jvm {
-                        message: "step failed".to_owned(),
-                    })
+            let _ = Session::initialize(Backend::Fake(FakeBackend::new(events.clone())), |_, r| {
+                r.push(move |_| {
+                    e1.lock().unwrap().push("release_1");
+                    Ok(())
                 });
+                r.push(|_| panic!("cleanup 2 panicked"));
+                Err(BridgeError::Jvm {
+                    message: "step failed".to_owned(),
+                })
+            });
         });
 
         assert!(panicked.is_err());

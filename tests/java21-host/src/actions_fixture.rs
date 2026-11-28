@@ -123,7 +123,6 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkActions(
         session.disconnect().unwrap();
     })
     .is_ok()
-    .into()
 }
 
 /// # Safety
@@ -183,5 +182,4 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkTiming(
         connection.close().unwrap();
     })
     .is_ok()
-    .into()
 }

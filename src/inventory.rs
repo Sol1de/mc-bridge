@@ -200,13 +200,12 @@ fn validate_click_slot_args(slot: i32, button: u8, action: ClickAction) -> Resul
 fn read_inventory(game: &mut Mapped<'_, '_>, player: &JObject<'_>) -> Result<InventorySnapshot> {
     let inventory = game.call_object(player, "minecraft.player.get_inventory")?;
     let selected = game.field_int(&inventory, "minecraft.inventory.selected")?;
-    let selected_hotbar_slot =
-        u8::try_from(selected)
-            .ok()
-            .filter(|&slot| slot <= 8)
-            .ok_or_else(|| BridgeError::Jvm {
-                message: format!("selected hotbar slot out of range: {selected}"),
-            })?;
+    let selected_hotbar_slot = u8::try_from(selected)
+        .ok()
+        .filter(|&slot| slot <= 8)
+        .ok_or_else(|| BridgeError::Jvm {
+            message: format!("selected hotbar slot out of range: {selected}"),
+        })?;
     let mut main = std::array::from_fn(|_| None);
     for (index, slot) in main.iter_mut().enumerate() {
         *slot = game.frame(32, |game| {
@@ -273,11 +272,17 @@ mod tests {
         }
         assert!(matches!(
             validate_hotbar_slot(9),
-            Err(BridgeError::InvalidArgument { argument: "slot", .. })
+            Err(BridgeError::InvalidArgument {
+                argument: "slot",
+                ..
+            })
         ));
         assert!(matches!(
             validate_hotbar_slot(u8::MAX),
-            Err(BridgeError::InvalidArgument { argument: "slot", .. })
+            Err(BridgeError::InvalidArgument {
+                argument: "slot",
+                ..
+            })
         ));
     }
 
@@ -285,13 +290,23 @@ mod tests {
     fn click_slot_argument_validation() {
         assert!(matches!(
             validate_click_slot_args(-1, 0, ClickAction::Pickup),
-            Err(BridgeError::InvalidArgument { argument: "slot", .. })
+            Err(BridgeError::InvalidArgument {
+                argument: "slot",
+                ..
+            })
         ));
         assert!(matches!(
             validate_click_slot_args(-999, 0, ClickAction::Pickup),
-            Err(BridgeError::InvalidArgument { argument: "slot", .. })
+            Err(BridgeError::InvalidArgument {
+                argument: "slot",
+                ..
+            })
         ));
-        for action in [ClickAction::Pickup, ClickAction::QuickMove, ClickAction::Throw] {
+        for action in [
+            ClickAction::Pickup,
+            ClickAction::QuickMove,
+            ClickAction::Throw,
+        ] {
             assert!(validate_click_slot_args(0, 0, action).is_ok());
             assert!(validate_click_slot_args(0, 1, action).is_ok());
             assert!(matches!(

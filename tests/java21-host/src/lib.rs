@@ -20,11 +20,11 @@ mod error;
 #[allow(dead_code)]
 #[path = "../../../src/input.rs"]
 mod input;
-#[path = "../../../src/members.rs"]
-mod members;
 #[allow(dead_code)]
 #[path = "../../../src/mapped.rs"]
 mod mapped;
+#[path = "../../../src/members.rs"]
+mod members;
 #[allow(dead_code)]
 #[path = "../../../src/player.rs"]
 mod player;
@@ -45,8 +45,8 @@ use player::{EntitySnapshot, GameMode, Vec3};
 use session::Session;
 use world::EntityHandle;
 
-mod hook_proof;
 mod actions_fixture;
+mod hook_proof;
 mod inventory_fixture;
 #[path = "player.rs"]
 mod player_fixture;
@@ -396,7 +396,8 @@ pub unsafe extern "system" fn Java_SessionHost_checkConnectionFailedCleanup(
             })
             .expect("override java.specification.version");
 
-        let err = unsafe { Bridge::connect() }.expect_err("connect must fail with ConnectionFailed");
+        let err =
+            unsafe { Bridge::connect() }.expect_err("connect must fail with ConnectionFailed");
         match err {
             PublicBridgeError::Jvm { message } => {
                 assert!(message.contains("connect failed"), "{message}");
@@ -512,14 +513,12 @@ fn exercise_partial_init_cleanup() {
         atomic::{AtomicBool, Ordering},
     };
 
-    let connection =
-        unsafe { jvm_link::Connection::connect_existing() }.expect("connect_existing");
+    let connection = unsafe { jvm_link::Connection::connect_existing() }.expect("connect_existing");
     let released = Arc::new(AtomicBool::new(false));
     let released_flag = released.clone();
 
-    let err = session::Session::initialize(
-        session::Backend::Jvm(connection),
-        |backend, resources| {
+    let err =
+        session::Session::initialize(session::Backend::Jvm(connection), |backend, resources| {
             let mut global = Some(backend.with_env(|env| {
                 let local = env.new_string("partial-init-resource")?;
                 Ok(env.new_global_ref(&local)?)
@@ -537,9 +536,8 @@ fn exercise_partial_init_cleanup() {
                 class: "java.lang.ClassNotFoundException".to_owned(),
                 message: Some("simulated partial init failure".to_owned()),
             })
-        },
-    )
-    .expect_err("partial init must fail");
+        })
+        .expect_err("partial init must fail");
 
     assert!(matches!(
         err,
@@ -632,7 +630,8 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
         // 1. In-flight task blocks Render thread, second task is queued, disconnect_with_timeout
         //    cancels the queued task with Cancelled, times out in Disconnecting (no unload),
         //    then retries cleanly once the in-flight task finishes and stale GameTask runs safely.
-        let session = Arc::new(unsafe { session::Bridge::connect() }.expect("connect disconnect 1"));
+        let session =
+            Arc::new(unsafe { session::Bridge::connect() }.expect("connect disconnect 1"));
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
 
@@ -678,7 +677,8 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
         session.disconnect().expect("idempotent disconnect");
 
         // 2. Normal disconnect drains a short in-flight task to completion.
-        let session2 = Arc::new(unsafe { session::Bridge::connect() }.expect("connect disconnect 2"));
+        let session2 =
+            Arc::new(unsafe { session::Bridge::connect() }.expect("connect disconnect 2"));
         let entered2 = Arc::new(Barrier::new(2));
         let s3 = session2.clone();
         let b_entered2 = entered2.clone();
@@ -690,7 +690,9 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
             })
         });
         entered2.wait();
-        session2.disconnect().expect("disconnect drains in-flight op");
+        session2
+            .disconnect()
+            .expect("disconnect drains in-flight op");
         assert_eq!(draining.join().expect("draining worker panicked"), Ok(99));
         assert_eq!(session2.state(), session::SessionState::Disconnected);
         assert_eq!(dispatch::Dispatcher::active_callbacks(), 0);
@@ -700,7 +702,9 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
         assert_eq!(reconnected.run_on_game_thread(|| 7_i32).unwrap(), 7);
         assert_eq!(session2.state(), session::SessionState::Disconnected);
         reconnected.disconnect().expect("public disconnect");
-        reconnected.disconnect().expect("public idempotent disconnect");
+        reconnected
+            .disconnect()
+            .expect("public idempotent disconnect");
         assert!(matches!(
             reconnected.run_on_game_thread(|| 1_i32),
             Err(PublicBridgeError::Disconnected)
@@ -1000,7 +1004,10 @@ fn exercise_member_resolution_121() {
             assert_eq!(xa, 1.25);
             env.delete_local_ref(mot_pkt);
 
-            assert!(m.try_class(env, "minecraft.position_move_rotation")?.is_none());
+            assert!(
+                m.try_class(env, "minecraft.position_move_rotation")?
+                    .is_none()
+            );
             assert!(
                 m.try_method(
                     env,
@@ -1451,7 +1458,8 @@ fn exercise_classloader_switch(
     use jni::signature::{Primitive, ReturnType};
     use members::ExpectedMethod;
 
-    let session = unsafe { session::Bridge::connect() }.expect("connect classloader switch fixture");
+    let session =
+        unsafe { session::Bridge::connect() }.expect("connect classloader switch fixture");
     session
         .with_members(|env, m| {
             let la = env.new_local_ref(loader_a_global).unwrap();

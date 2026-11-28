@@ -18,10 +18,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkInventory(
                 assert_eq!(session.inventory().unwrap(), None);
                 assert_eq!(session.select_hotbar_slot(0).unwrap(), None);
                 assert_eq!(session.menu().unwrap(), None);
-                assert_eq!(
-                    session.click_slot(0, 0, ClickAction::Pickup).unwrap(),
-                    None
-                );
+                assert_eq!(session.click_slot(0, 0, ClickAction::Pickup).unwrap(), None);
                 assert_eq!(session.drop(false).unwrap(), None);
                 check_invalid_arguments(&session);
             }
@@ -121,17 +118,13 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkInventory(
             // Stage 6: Null containerMenu state (invalid/absent menu)
             6 => {
                 assert_eq!(session.menu().unwrap(), None);
-                assert_eq!(
-                    session.click_slot(0, 0, ClickAction::Pickup).unwrap(),
-                    None
-                );
+                assert_eq!(session.click_slot(0, 0, ClickAction::Pickup).unwrap(), None);
             }
             _ => panic!("unknown inventory fixture stage"),
         }
         session.disconnect().unwrap();
     })
     .is_ok()
-    .into()
 }
 
 fn check_invalid_arguments(session: &Session) {

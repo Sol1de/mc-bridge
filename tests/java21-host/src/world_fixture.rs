@@ -97,7 +97,6 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkWorld(
         }
     })
     .is_ok()
-    .into()
 }
 
 fn check_blocks_and_tab(session: &Session) {

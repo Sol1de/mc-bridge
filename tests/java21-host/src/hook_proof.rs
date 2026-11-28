@@ -28,16 +28,16 @@ pub extern "system" fn Java_HookHost_openCallbacks(
 ) -> sys::jboolean {
     CALLBACKS.with_borrow_mut(|slot| {
         if slot.is_some() {
-            return false.into();
+            return false;
         }
         match unsafe { Connection::connect_existing() } {
             Ok(connection) => {
                 *slot = Some(Arc::new(connection));
-                true.into()
+                true
             }
             Err(error) => {
                 eprintln!("open callback connection: {error}");
-                false.into()
+                false
             }
         }
     })
@@ -52,11 +52,11 @@ pub extern "system" fn Java_HookHost_closeCallbacks(
         if let Some(connection) = slot.as_ref() {
             if let Err(error) = connection.close() {
                 eprintln!("close callback connection: {error}");
-                return false.into();
+                return false;
             }
             slot.take();
         }
-        true.into()
+        true
     })
 }
 
@@ -263,11 +263,11 @@ pub extern "system" fn Java_HookHost_verifyTimingArtifact(
             .and_then(|result| result)
     });
     match result {
-        Ok(Ok(())) => true.into(),
+        Ok(Ok(())) => true,
         Ok(Err(error)) => {
             eprintln!("production timing hooks: {error}");
-            false.into()
+            false
         }
-        Err(_) => false.into(),
+        Err(_) => false,
     }
 }

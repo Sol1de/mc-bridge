@@ -11,7 +11,10 @@ pub enum BridgeError {
     /// Session is closed, closing, or was never opened.
     Disconnected,
     /// An argument violates the operation's contract.
-    InvalidArgument { argument: &'static str, reason: &'static str },
+    InvalidArgument {
+        argument: &'static str,
+        reason: &'static str,
+    },
     /// The game thread could not accept or start the operation.
     GameThreadUnavailable,
     /// The operation was cancelled before starting (for example by `Session::disconnect`).

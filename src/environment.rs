@@ -423,7 +423,12 @@ fn collect_candidate_class_loaders<'local>(env: &mut Env<'local>) -> Result<Vec<
     }
 
     let active = env
-        .call_method(&group, jstr(c"activeCount"), msig("()I").method_signature(), &[])
+        .call_method(
+            &group,
+            jstr(c"activeCount"),
+            msig("()I").method_signature(),
+            &[],
+        )
         .and_then(|v| v.i())
         .map_err(|e| map_local_jni_error(env, e))?;
 
@@ -630,7 +635,11 @@ fn read_version_id(env: &mut Env<'_>, loader: &JObject<'_>) -> Result<Option<Str
         })
 }
 
-fn read_stream_bounded(env: &mut Env<'_>, stream: &JObject<'_>, max_bytes: usize) -> Result<Vec<u8>> {
+fn read_stream_bounded(
+    env: &mut Env<'_>,
+    stream: &JObject<'_>,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     const CHUNK: usize = 4096;
     let jbuf: JByteArray<'_> = env
         .new_byte_array(CHUNK)
@@ -834,7 +843,10 @@ impl<'a> JsonCursor<'a> {
                     // Valid UTF-8 was verified up front; copy full UTF-8 char.
                     let rest = std::str::from_utf8(&self.bytes[self.pos..])
                         .map_err(|_| "invalid UTF-8 boundary".to_owned())?;
-                    let ch = rest.chars().next().ok_or_else(|| "unexpected EOF".to_owned())?;
+                    let ch = rest
+                        .chars()
+                        .next()
+                        .ok_or_else(|| "unexpected EOF".to_owned())?;
                     out.push(ch);
                     self.pos += ch.len_utf8();
                 }
@@ -1013,17 +1025,105 @@ mod tests {
     #[test]
     fn resolves_all_ten_matrix_configurations_and_alias() {
         let matrix = [
-            ("1.21", false, false, false, Launcher::Standard, Loader::None, "fgo"),
-            ("1.21.0", false, false, false, Launcher::Standard, Loader::None, "fgo"),
-            ("1.21", false, true, false, Launcher::Standard, Loader::Fabric, "net/minecraft/class_310"),
-            ("1.21", false, false, true, Launcher::Standard, Loader::Forge, "net/minecraft/client/Minecraft"),
-            ("1.21", true, false, false, Launcher::Lunar, Loader::None, "net/minecraft/client/Minecraft"),
-            ("1.21", true, true, false, Launcher::Lunar, Loader::Fabric, "net/minecraft/class_310"),
-            ("1.21.11", false, false, false, Launcher::Standard, Loader::None, "gfj"),
-            ("1.21.11", false, true, false, Launcher::Standard, Loader::Fabric, "net/minecraft/class_310"),
-            ("1.21.11", false, false, true, Launcher::Standard, Loader::Forge, "net/minecraft/client/Minecraft"),
-            ("1.21.11", true, false, false, Launcher::Lunar, Loader::None, "net/minecraft/client/Minecraft"),
-            ("1.21.11", true, true, false, Launcher::Lunar, Loader::Fabric, "net/minecraft/class_310"),
+            (
+                "1.21",
+                false,
+                false,
+                false,
+                Launcher::Standard,
+                Loader::None,
+                "fgo",
+            ),
+            (
+                "1.21.0",
+                false,
+                false,
+                false,
+                Launcher::Standard,
+                Loader::None,
+                "fgo",
+            ),
+            (
+                "1.21",
+                false,
+                true,
+                false,
+                Launcher::Standard,
+                Loader::Fabric,
+                "net/minecraft/class_310",
+            ),
+            (
+                "1.21",
+                false,
+                false,
+                true,
+                Launcher::Standard,
+                Loader::Forge,
+                "net/minecraft/client/Minecraft",
+            ),
+            (
+                "1.21",
+                true,
+                false,
+                false,
+                Launcher::Lunar,
+                Loader::None,
+                "net/minecraft/client/Minecraft",
+            ),
+            (
+                "1.21",
+                true,
+                true,
+                false,
+                Launcher::Lunar,
+                Loader::Fabric,
+                "net/minecraft/class_310",
+            ),
+            (
+                "1.21.11",
+                false,
+                false,
+                false,
+                Launcher::Standard,
+                Loader::None,
+                "gfj",
+            ),
+            (
+                "1.21.11",
+                false,
+                true,
+                false,
+                Launcher::Standard,
+                Loader::Fabric,
+                "net/minecraft/class_310",
+            ),
+            (
+                "1.21.11",
+                false,
+                false,
+                true,
+                Launcher::Standard,
+                Loader::Forge,
+                "net/minecraft/client/Minecraft",
+            ),
+            (
+                "1.21.11",
+                true,
+                false,
+                false,
+                Launcher::Lunar,
+                Loader::None,
+                "net/minecraft/client/Minecraft",
+            ),
+            (
+                "1.21.11",
+                true,
+                true,
+                false,
+                Launcher::Lunar,
+                Loader::Fabric,
+                "net/minecraft/class_310",
+            ),
         ];
 
         let client_id: ClassId = PROOF_CLIENT_SYMBOL.parse().unwrap();
@@ -1046,7 +1146,10 @@ mod tests {
                     loader,
                 }
             );
-            assert_eq!(selection.class(&client_id).unwrap().runtime_name, expected_client);
+            assert_eq!(
+                selection.class(&client_id).unwrap().runtime_name,
+                expected_client
+            );
         }
     }
 
@@ -1075,7 +1178,15 @@ mod tests {
         }
 
         // Unsupported Minecraft versions (exact matching, no fallback).
-        for version in ["1.21.1", "1.21.4", "1.21-pre1", "24w14a", "26.1", " 1.21", "01.21"] {
+        for version in [
+            "1.21.1",
+            "1.21.4",
+            "1.21-pre1",
+            "24w14a",
+            "26.1",
+            " 1.21",
+            "01.21",
+        ] {
             let err = resolve_detected_environment(&ProbeReport {
                 versions: vec![version.to_owned()],
                 ..ProbeReport::default()

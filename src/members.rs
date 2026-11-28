@@ -469,7 +469,10 @@ impl MemberCache {
             state.generation = state.generation.wrapping_add(1);
             state.fields.clear();
             state.methods.clear();
-            (std::mem::take(&mut state.classes), state.class_loader.take())
+            (
+                std::mem::take(&mut state.classes),
+                state.class_loader.take(),
+            )
         };
         drop(dropped_classes);
         drop(dropped_loader);
@@ -907,31 +910,31 @@ impl MemberCache {
         partial_tick: f32,
         use_fov_setting: bool,
     ) -> Result<f32> {
-        let (resolved, kind) = if let Some(cached) = self.cached_method(SYM_GAME_RENDERER_GET_FOV)?
-        {
-            let kind =
-                classify_get_fov_parts(self.selection, cached.is_static(), &cached.descriptor)?;
-            (cached, kind)
-        } else {
-            let member = resolve_method_mapping(self.selection, SYM_GAME_RENDERER_GET_FOV)?;
-            let kind = classify_get_fov(self.selection, &member)?;
-            let ret_ty = match kind {
-                FovReturnType::Double => ReturnType::Primitive(Primitive::Double),
-                FovReturnType::Float => ReturnType::Primitive(Primitive::Float),
+        let (resolved, kind) =
+            if let Some(cached) = self.cached_method(SYM_GAME_RENDERER_GET_FOV)? {
+                let kind =
+                    classify_get_fov_parts(self.selection, cached.is_static(), &cached.descriptor)?;
+                (cached, kind)
+            } else {
+                let member = resolve_method_mapping(self.selection, SYM_GAME_RENDERER_GET_FOV)?;
+                let kind = classify_get_fov(self.selection, &member)?;
+                let ret_ty = match kind {
+                    FovReturnType::Double => ReturnType::Primitive(Primitive::Double),
+                    FovReturnType::Float => ReturnType::Primitive(Primitive::Float),
+                };
+                const ARGS: [JavaType; 3] = [
+                    JavaType::Object,
+                    JavaType::Primitive(Primitive::Float),
+                    JavaType::Primitive(Primitive::Boolean),
+                ];
+                let resolved = self.resolve_method_from_mapping(
+                    env,
+                    SYM_GAME_RENDERER_GET_FOV,
+                    member,
+                    Some(ExpectedMethod::instance(&ARGS, ret_ty)),
+                )?;
+                (resolved, kind)
             };
-            const ARGS: [JavaType; 3] = [
-                JavaType::Object,
-                JavaType::Primitive(Primitive::Float),
-                JavaType::Primitive(Primitive::Boolean),
-            ];
-            let resolved = self.resolve_method_from_mapping(
-                env,
-                SYM_GAME_RENDERER_GET_FOV,
-                member,
-                Some(ExpectedMethod::instance(&ARGS, ret_ty)),
-            )?;
-            (resolved, kind)
-        };
         let id = resolved.instance_id(SYM_GAME_RENDERER_GET_FOV)?;
         let raw_args = [
             JValue::Object(camera).as_jni(),
@@ -960,28 +963,27 @@ impl MemberCache {
         partial_tick: f32,
     ) -> Result<f32> {
         let ret_ty = ReturnType::Primitive(Primitive::Float);
-        let (resolved, arg_kind) =
-            if let Some(cached) = self.cached_method(SYM_ITEM_COOLDOWNS_GET_PERCENT)? {
-                let kind = classify_cooldown_percent_parts(
-                    self.selection,
-                    cached.is_static(),
-                    &cached.descriptor,
-                )?;
-                (cached, kind)
-            } else {
-                let member =
-                    resolve_method_mapping(self.selection, SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
-                let kind = classify_cooldown_percent(self.selection, &member)?;
-                const ARGS: [JavaType; 2] =
-                    [JavaType::Object, JavaType::Primitive(Primitive::Float)];
-                let resolved = self.resolve_method_from_mapping(
-                    env,
-                    SYM_ITEM_COOLDOWNS_GET_PERCENT,
-                    member,
-                    Some(ExpectedMethod::instance(&ARGS, ret_ty)),
-                )?;
-                (resolved, kind)
-            };
+        let (resolved, arg_kind) = if let Some(cached) =
+            self.cached_method(SYM_ITEM_COOLDOWNS_GET_PERCENT)?
+        {
+            let kind = classify_cooldown_percent_parts(
+                self.selection,
+                cached.is_static(),
+                &cached.descriptor,
+            )?;
+            (cached, kind)
+        } else {
+            let member = resolve_method_mapping(self.selection, SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
+            let kind = classify_cooldown_percent(self.selection, &member)?;
+            const ARGS: [JavaType; 2] = [JavaType::Object, JavaType::Primitive(Primitive::Float)];
+            let resolved = self.resolve_method_from_mapping(
+                env,
+                SYM_ITEM_COOLDOWNS_GET_PERCENT,
+                member,
+                Some(ExpectedMethod::instance(&ARGS, ret_ty)),
+            )?;
+            (resolved, kind)
+        };
         let cooldown_id = resolved.instance_id(SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
 
         match arg_kind {
@@ -1563,13 +1565,21 @@ mod tests {
             let fall = resolve_field_mapping(selection, SYM_ENTITY_FALL_DISTANCE).unwrap();
             let fov = resolve_method_mapping(selection, SYM_GAME_RENDERER_GET_FOV).unwrap();
             let cd = resolve_method_mapping(selection, SYM_ITEM_COOLDOWNS_GET_PERCENT).unwrap();
-            let y_rot = resolve_method_mapping(selection, SYM_MOVE_ENTITY_PACKET_GET_Y_ROT).unwrap();
-            let x_rot = resolve_method_mapping(selection, SYM_MOVE_ENTITY_PACKET_GET_X_ROT).unwrap();
+            let y_rot =
+                resolve_method_mapping(selection, SYM_MOVE_ENTITY_PACKET_GET_Y_ROT).unwrap();
+            let x_rot =
+                resolve_method_mapping(selection, SYM_MOVE_ENTITY_PACKET_GET_X_ROT).unwrap();
 
             match version {
                 "1.21" => {
-                    assert_eq!(classify_fall_distance(&fall).unwrap(), FallDistanceType::Float);
-                    assert_eq!(classify_get_fov(selection, &fov).unwrap(), FovReturnType::Double);
+                    assert_eq!(
+                        classify_fall_distance(&fall).unwrap(),
+                        FallDistanceType::Float
+                    );
+                    assert_eq!(
+                        classify_get_fov(selection, &fov).unwrap(),
+                        FovReturnType::Double
+                    );
                     assert_eq!(
                         classify_cooldown_percent(selection, &cd).unwrap(),
                         CooldownPercentArg::Item
@@ -1584,8 +1594,14 @@ mod tests {
                     );
                 }
                 "1.21.11" => {
-                    assert_eq!(classify_fall_distance(&fall).unwrap(), FallDistanceType::Double);
-                    assert_eq!(classify_get_fov(selection, &fov).unwrap(), FovReturnType::Float);
+                    assert_eq!(
+                        classify_fall_distance(&fall).unwrap(),
+                        FallDistanceType::Double
+                    );
+                    assert_eq!(
+                        classify_get_fov(selection, &fov).unwrap(),
+                        FovReturnType::Float
+                    );
                     assert_eq!(
                         classify_cooldown_percent(selection, &cd).unwrap(),
                         CooldownPercentArg::ItemStack
