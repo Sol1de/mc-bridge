@@ -6,11 +6,9 @@ license = "MIT"
 description = "Minecraft facade for native code running inside a Java 21 JVM on Windows x64"
 repository = "https://github.com/Sol1de/mc-bridge"
 readme = "README.md"
+# Not on crates.io until MB-11 validates v1; the CI publish job skips it while this is set.
+publish = false
 
 [dependencies]
 jvm-link = { version = "0.2.0", features = ["jvmti"] }
 mc-mappings = "0.1.1"
-
-# shortcut: local mc-mappings 0.1.1 (data_version 3, KeyMapping.isDown field) until it is published on crates.io; drop this then.
-[patch.crates-io]
-mc-mappings = { path = "../mc_mappings" }

@@ -1,0 +1,20 @@
+param(
+    [Parameter(Mandatory)][ValidateSet('debug', 'release')][string]$BuildProfile
+)
+
+$ErrorActionPreference = 'Stop'
+
+# jvm-link/jvmti is always on in mc-bridge: no feature matrix.
+$cargoArgs = @('--locked')
+if ($BuildProfile -eq 'release') { $cargoArgs += '--release' }
+cargo clippy --all-targets @cargoArgs -- -D warnings
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo test @cargoArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo doc --no-deps @cargoArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo package --locked
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# The in-game agent only runs inside a local game (spec/integration/ingame.md); CI keeps it lint-clean.
+cargo clippy --all-targets --manifest-path tests/ingame-agent/Cargo.toml @cargoArgs -- -D warnings
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
