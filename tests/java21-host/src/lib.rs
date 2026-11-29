@@ -492,6 +492,41 @@ fn exercise_java_exception_conversion() {
         }
     );
 
+    // A bootstrap helper class left by another mc-bridge build is rejected, not reused.
+    let rejected = session
+        .with_members(|env, _| {
+            let name = c"java/lang/McBridgeTiming";
+            let bytes = include_bytes!("../../../src/McBridgeTiming.class");
+            let class = bytecode::bootstrap_class(env, name, bytes)?;
+            let field = environment::jstr(c"build");
+            let sig = environment::fsig("Ljava/lang/String;");
+            let current = env
+                .get_static_field(&class, field, sig.field_signature())
+                .and_then(|value| value.l())
+                .map_err(|error| environment::map_local_jni_error(env, error))?;
+            env.new_string("stale")
+                .and_then(|stale| {
+                    env.set_static_field(&class, field, sig.field_signature(), (&stale).into())
+                })
+                .map_err(|error| environment::map_local_jni_error(env, error))?;
+            let rejected = bytecode::bootstrap_class(env, name, bytes).err();
+            env.set_static_field(&class, field, sig.field_signature(), (&current).into())
+                .map_err(|error| environment::map_local_jni_error(env, error))?;
+            bytecode::bootstrap_class(env, name, bytes)?;
+            // A loaded class without the field, like a helper from a build before the check.
+            let no_field = bytecode::bootstrap_class(env, c"java/lang/Object", &[]).err();
+            assert!(
+                matches!(no_field, Some(BridgeError::UnsupportedEnvironment { .. })),
+                "class without build field must be rejected: {no_field:?}"
+            );
+            Ok(rejected)
+        })
+        .expect("helper build check");
+    assert!(
+        matches!(rejected, Some(BridgeError::UnsupportedEnvironment { .. })),
+        "stale helper class must be rejected: {rejected:?}"
+    );
+
     // All exceptions were handled locally inside jvm-link scopes, so disconnect succeeds cleanly.
     session
         .disconnect()

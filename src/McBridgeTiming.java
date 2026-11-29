@@ -5,6 +5,8 @@ import java.lang.reflect.Method;
 import java.util.WeakHashMap;
 
 public final class McBridgeTiming {
+    // Set by mc-bridge when it defines this class; detects a stale class from an earlier build.
+    static String build;
     private static final WeakHashMap<Class<?>, McBridgeTiming> STATES = new WeakHashMap<>();
 
     volatile int owners;

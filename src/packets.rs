@@ -274,49 +274,52 @@ impl SessionPackets {
                 return Ok(());
             }
             let mut items = this.drain_held(filter);
-            while let Some(item) = items.pop_front() {
-                let Some(item) = transfer_to_next_holder(&mut game, &active_conn, item)? else {
-                    continue;
-                };
-                let listener_global = game
-                    .env
-                    .new_global_ref(&active_conn)
-                    .map_err(|e| map_local_jni_error(game.env, e))?;
-                let packet_local = game
-                    .env
-                    .new_local_ref(&item.packet)
-                    .map_err(|e| map_local_jni_error(game.env, e))?;
-                {
-                    *ACTIVE_BYPASS.lock().unwrap_or_else(|e| e.into_inner()) = Some(BypassEntry {
-                        kind: item.intercept_kind,
-                        listener: listener_global,
-                        packet: item.packet,
-                    });
-                }
-                let _clear_bypass = ClearBypassGuard;
-                let call_res = game.call(
-                    &active_conn,
-                    item.intercept_kind.symbol(),
-                    &[JavaType::Object],
-                    VOID,
-                    &[JValue::from(&packet_local).as_jni()],
-                );
-                game.env.delete_local_ref(packet_local);
-                if let Err(err) = call_res {
-                    if !items.is_empty() {
-                        let rest_listener = game.env.new_global_ref(&active_conn).ok();
-                        let mut state = this.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if state.listener.is_none() {
-                            state.listener = rest_listener;
-                        }
-                        while let Some(remaining) = items.pop_front() {
-                            state.insert_sorted(remaining);
-                        }
+            let delivered = (|| {
+                while let Some(item) = items.pop_front() {
+                    let Some(item) = transfer_to_next_holder(&mut game, &active_conn, item)? else {
+                        continue;
+                    };
+                    let listener_global = game
+                        .env
+                        .new_global_ref(&active_conn)
+                        .map_err(|e| map_local_jni_error(game.env, e))?;
+                    let packet_local = game
+                        .env
+                        .new_local_ref(&item.packet)
+                        .map_err(|e| map_local_jni_error(game.env, e))?;
+                    {
+                        *ACTIVE_BYPASS.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(BypassEntry {
+                                kind: item.intercept_kind,
+                                listener: listener_global,
+                                packet: item.packet,
+                            });
                     }
-                    return Err(err);
+                    let _clear_bypass = ClearBypassGuard;
+                    let call_res = game.call(
+                        &active_conn,
+                        item.intercept_kind.symbol(),
+                        &[JavaType::Object],
+                        VOID,
+                        &[JValue::from(&packet_local).as_jni()],
+                    );
+                    game.env.delete_local_ref(packet_local);
+                    call_res?;
+                }
+                Ok(())
+            })();
+            // The failing packet is lost; keep the rest held for the next release.
+            if delivered.is_err() && !items.is_empty() {
+                let rest_listener = game.env.new_global_ref(&active_conn).ok();
+                let mut state = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.listener.is_none() {
+                    state.listener = rest_listener;
+                }
+                while let Some(remaining) = items.pop_front() {
+                    state.insert_sorted(remaining);
                 }
             }
-            Ok(())
+            delivered
         })
     }
 

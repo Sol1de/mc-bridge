@@ -12,6 +12,8 @@ import jdk.internal.org.objectweb.asm.Type;
 import static jdk.internal.org.objectweb.asm.Opcodes.*;
 
 final class BridgeTransform extends ClassVisitor {
+    // Set by mc-bridge when it defines this class; detects a stale class from an earlier build.
+    static String build;
     static final int TIMING_TICK = 0;
     static final int TIMING_FOV = 1;
     static final int OBSERVE_ENTER = 2;

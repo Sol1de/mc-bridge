@@ -644,7 +644,7 @@ fn read_version_id(env: &mut Env<'_>, loader: &JObject<'_>) -> Result<Option<Str
         return Ok(None);
     }
 
-    let read_result = read_stream_bounded(env, &stream, MAX_VERSION_JSON_BYTES);
+    let read_result = read_stream_bounded(env, &stream);
 
     // Always close the Java InputStream without masking a prior error.
     let close_res = env.call_method(&stream, jstr(c"close"), msig("()V").method_signature(), &[]);
@@ -662,66 +662,32 @@ fn read_version_id(env: &mut Env<'_>, loader: &JObject<'_>) -> Result<Option<Str
         })
 }
 
-fn read_stream_bounded(
-    env: &mut Env<'_>,
-    stream: &JObject<'_>,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
-    const CHUNK: usize = 4096;
-    let jbuf: JByteArray<'_> = env
-        .new_byte_array(CHUNK)
+/// Reads `stream` up to `MAX_VERSION_JSON_BYTES`, failing when it holds more.
+fn read_stream_bounded(env: &mut Env<'_>, stream: &JObject<'_>) -> Result<Vec<u8>> {
+    // One byte past the cap tells a full-size file from an oversized one.
+    const LIMIT: i32 = MAX_VERSION_JSON_BYTES as i32 + 1;
+    let bytes = env
+        .call_method(
+            stream,
+            jstr(c"readNBytes"),
+            msig("(I)[B").method_signature(),
+            &[LIMIT.into()],
+        )
+        .and_then(|value| value.l())
+        .and_then(|value| env.cast_local::<JByteArray>(value))
+        .and_then(|value| {
+            let bytes = env.convert_byte_array(&value);
+            env.delete_local_ref(value);
+            bytes
+        })
         .map_err(|e| map_local_jni_error(env, e))?;
-    let mut raw = [0i8; CHUNK];
-    let mut out = Vec::new();
-    let mut zero_reads = 0usize;
-
-    loop {
-        let read = env
-            .call_method(
-                stream,
-                jstr(c"read"),
-                msig("([B)I").method_signature(),
-                &[(&jbuf).into()],
-            )
-            .and_then(|v| v.i());
-        let n = match read {
-            Ok(n) if n < 0 => break,
-            Ok(0) => {
-                zero_reads += 1;
-                if zero_reads > 64 {
-                    env.delete_local_ref(jbuf);
-                    return Err(BridgeError::UnsupportedEnvironment {
-                        detected: None,
-                        reason: format!("{VERSION_RESOURCE} stream stalled"),
-                    });
-                }
-                continue;
-            }
-            Ok(n) => {
-                zero_reads = 0;
-                n as usize
-            }
-            Err(e) => {
-                env.delete_local_ref(jbuf);
-                return Err(map_local_jni_error(env, e));
-            }
-        };
-        if out.len().saturating_add(n) > max_bytes {
-            env.delete_local_ref(jbuf);
-            return Err(BridgeError::UnsupportedEnvironment {
-                detected: None,
-                reason: format!("{VERSION_RESOURCE} exceeds {max_bytes} bytes"),
-            });
-        }
-        if let Err(e) = jbuf.get_region(env, 0, &mut raw[..n]) {
-            env.delete_local_ref(jbuf);
-            return Err(map_local_jni_error(env, e));
-        }
-        out.extend(raw[..n].iter().map(|&b| b as u8));
+    if bytes.len() > MAX_VERSION_JSON_BYTES {
+        return Err(BridgeError::UnsupportedEnvironment {
+            detected: None,
+            reason: format!("{VERSION_RESOURCE} exceeds {MAX_VERSION_JSON_BYTES} bytes"),
+        });
     }
-
-    env.delete_local_ref(jbuf);
-    Ok(out)
+    Ok(bytes)
 }
 
 pub(crate) fn map_local_jni_error(env: &mut Env<'_>, error: jni::errors::Error) -> BridgeError {

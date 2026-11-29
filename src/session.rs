@@ -310,7 +310,7 @@ impl Session {
     }
 
     /// Selected `mc-mappings` profile for this session.
-    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
+    #[allow(dead_code)] // Used only by the Java 21 technical host.
     pub(crate) fn selection(&self) -> Option<mc_mappings::Selection<'static>> {
         self.context.members.as_ref().map(|m| m.selection())
     }
@@ -375,7 +375,6 @@ impl Session {
         self.disconnect_with_timeout(DRAIN_TIMEOUT)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn disconnect_with_timeout(&self, timeout: Duration) -> Result<()> {
         let mut guard = {
             let mut lifecycle = self.lock();
@@ -450,7 +449,7 @@ impl Session {
     }
 
     /// Runs a crate-internal JNI operation inside a `jvm-link` scope while connected.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))] // Used only by tests and the Java 21 technical host.
     pub(crate) fn with_env<T>(
         &self,
         operation: impl for<'local> FnOnce(&mut Env<'local>) -> jvm_link::Result<T>,
@@ -547,7 +546,6 @@ pub(crate) struct InitResources {
 }
 
 impl InitResources {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push(&mut self, release: impl FnMut(&Backend) -> Result<()> + Send + 'static) {
         self.items.push(Box::new(release));
     }
@@ -592,7 +590,6 @@ impl Backend {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_env<T>(
         &self,
         operation: impl for<'local> FnOnce(&mut Env<'local>) -> jvm_link::Result<T>,

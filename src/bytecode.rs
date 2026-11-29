@@ -1,6 +1,6 @@
 use crate::{
     BridgeError, Result,
-    environment::{jstr, load_class, map_local_jni_error, msig},
+    environment::{fsig, jstr, load_class, map_local_jni_error, msig},
     hooks::{InterceptKind, ObserveKind, SubEntry, native_observe},
     packets::native_intercept,
     session::{Backend, map_jvm_error},
@@ -9,7 +9,7 @@ use jvm_link::{
     JvmtiCapabilities, JvmtiSession,
     jni::{
         Env, NativeMethod, errors,
-        objects::{JByteArray, JClass, JClassLoader, JObject},
+        objects::{JByteArray, JClass, JClassLoader, JObject, JString},
         refs::Global,
     },
 };
@@ -392,17 +392,19 @@ pub(crate) fn release_timing_binding(
 }
 
 fn rewrite_bytes(env: &mut Env<'_>, original: &[u8], specs: &[String]) -> Result<Vec<u8>> {
-    let transform = bootstrap_class(env, TRANSFORM, include_bytes!("BridgeTransform.class"))?;
-    let advice = bootstrap_class(
+    // Nested classes first: reading BridgeTransform's build field links it, which needs them.
+    // They carry no build field; BridgeTransform's check covers them.
+    let (advice, _) = load_or_define(
         env,
         TRANSFORM_ADVICE,
         include_bytes!("BridgeTransform$HookAdvice.class"),
     )?;
-    let spec_cls = bootstrap_class(
+    let (spec_cls, _) = load_or_define(
         env,
         TRANSFORM_SPEC,
         include_bytes!("BridgeTransform$Spec.class"),
     )?;
+    let transform = bootstrap_class(env, TRANSFORM, include_bytes!("BridgeTransform.class"))?;
     let result = (|| {
         let bytes = env.byte_array_from_slice(original)?;
         let spec_array = env.new_object_array(
@@ -433,17 +435,89 @@ fn rewrite_bytes(env: &mut Env<'_>, original: &[u8], specs: &[String]) -> Result
     result
 }
 
+/// FNV-1a hash of every helper class defined in the bootstrap loader (stable across Rust versions).
+static HELPERS_BUILD: LazyLock<String> = LazyLock::new(|| {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for bytes in [
+        &include_bytes!("McBridgeHooks.class")[..],
+        include_bytes!("McBridgeTiming.class"),
+        include_bytes!("BridgeTransform.class"),
+        include_bytes!("BridgeTransform$HookAdvice.class"),
+        include_bytes!("BridgeTransform$Spec.class"),
+    ] {
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+});
+
+/// Loads a top-level helper class, defining it on first use. The bootstrap loader never unloads
+/// a class, so one left by an earlier build (re-injection after a rebuild) fails here instead of
+/// running stale code.
 pub(crate) fn bootstrap_class<'local>(
     env: &mut Env<'local>,
     name: &'static CStr,
     bytes: &[u8],
 ) -> Result<JClass<'local>> {
+    let (class, defined) = load_or_define(env, name, bytes)?;
+    let field = jstr(c"build");
+    let sig = fsig("Ljava/lang/String;");
+    let checked = if defined {
+        env.new_string(HELPERS_BUILD.as_str())
+            .and_then(|build| {
+                let set =
+                    env.set_static_field(&class, field, sig.field_signature(), (&build).into());
+                env.delete_local_ref(build);
+                set
+            })
+            .map_err(|error| map_local_jni_error(env, error))
+    } else {
+        let build = env
+            .get_static_field(&class, field, sig.field_signature())
+            .and_then(|value| value.l())
+            .and_then(|value| env.cast_local::<JString>(value))
+            .and_then(|value| {
+                let build = (!value.is_null())
+                    .then(|| value.try_to_string(env))
+                    .transpose();
+                env.delete_local_ref(value);
+                build
+            });
+        match build {
+            Ok(Some(build)) if build == *HELPERS_BUILD => Ok(()),
+            _ => {
+                // A missing field (a build from before this check) also lands here.
+                env.exception_clear();
+                Err(BridgeError::UnsupportedEnvironment {
+                    detected: None,
+                    reason: format!(
+                        "{} from another mc-bridge build is loaded; restart the game",
+                        name.to_string_lossy()
+                    ),
+                })
+            }
+        }
+    };
+    if let Err(error) = checked {
+        env.delete_local_ref(class);
+        return Err(error);
+    }
+    Ok(class)
+}
+
+/// Returns the bootstrap class `name`, defining it from `bytes` when absent (`true` if defined).
+fn load_or_define<'local>(
+    env: &mut Env<'local>,
+    name: &'static CStr,
+    bytes: &[u8],
+) -> Result<(JClass<'local>, bool)> {
     let class = match load_class(
         env,
         &JObject::null(),
         name.to_str().expect("ASCII class name"),
     ) {
-        Ok(class) => return Ok(class),
+        Ok(class) => return Ok((class, false)),
         Err(jvm_link::Error::Operation(error)) => map_local_jni_error(env, error),
         Err(error) => map_jvm_error(error),
     };
@@ -452,6 +526,7 @@ pub(crate) fn bootstrap_class<'local>(
         error => return Err(error),
     }
     env.define_class(Some(jstr(name)), JClassLoader::null(), bytes)
+        .map(|class| (class, true))
         .map_err(|error| map_local_jni_error(env, error))
 }
 

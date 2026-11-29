@@ -1,6 +1,8 @@
 package java.lang;
 
 public final class McBridgeHooks {
+    // Set by mc-bridge when it defines this class; detects a stale class from an earlier build.
+    static String build;
     private static final Object GATE = new Object();
     private static final ThreadLocal<Object> REPLACEMENT = new ThreadLocal<>();
     private static final ThreadLocal<int[]> IN_TICK = new ThreadLocal<>();
