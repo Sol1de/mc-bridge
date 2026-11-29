@@ -282,7 +282,7 @@ pub extern "system" fn Java_HookHost_verifyTimingArtifact(
                 let installed = [TimingHook::Tick, TimingHook::Fov]
                     .into_iter()
                     .try_for_each(|hook| hooks.acquire(&backend, env, &members, hook).map(|_| ()));
-                let released = hooks.release(&backend, &members);
+                let released = hooks.release(&backend, &members, None);
                 members.destroy_in_env(env);
                 Ok(installed.and(released))
             })

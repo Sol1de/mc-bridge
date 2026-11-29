@@ -291,6 +291,7 @@ struct CacheState {
     fields: HashMap<String, Arc<ResolvedField>>,
     methods: HashMap<String, Arc<ResolvedMethod>>,
     scancodes: HashMap<i32, Option<i32>>,
+    cooldown_arg: Option<CooldownPercentArg>,
 }
 
 /// Session- and classloader-scoped cache of Java `Class<?>` globals and JNI member IDs.
@@ -316,6 +317,7 @@ impl MemberCache {
                 fields: HashMap::new(),
                 methods: HashMap::new(),
                 scancodes: HashMap::new(),
+                cooldown_arg: None,
             }),
         }
     }
@@ -377,6 +379,7 @@ impl MemberCache {
             state.fields.clear();
             state.methods.clear();
             state.scancodes.clear();
+            state.cooldown_arg = None;
             (
                 std::mem::take(&mut state.classes),
                 state.class_loader.take(),
@@ -678,27 +681,37 @@ impl MemberCache {
         env: &mut Env<'_>,
         entity: &JObject<'_>,
     ) -> Result<f64> {
-        let member = resolve_field_mapping(self.selection, SYM_ENTITY_FALL_DISTANCE)?;
-        let kind = classify_fall_distance(&member)?;
-        let expected_ty = match kind {
-            FallDistanceType::Float => JavaType::Primitive(Primitive::Float),
-            FallDistanceType::Double => JavaType::Primitive(Primitive::Double),
+        let resolved = match self.cached_field(SYM_ENTITY_FALL_DISTANCE)? {
+            Some(cached) => cached,
+            None => {
+                let member = resolve_field_mapping(self.selection, SYM_ENTITY_FALL_DISTANCE)?;
+                let expected_ty = match classify_fall_distance(&member)? {
+                    FallDistanceType::Float => JavaType::Primitive(Primitive::Float),
+                    FallDistanceType::Double => JavaType::Primitive(Primitive::Double),
+                };
+                self.resolve_field_from_mapping(
+                    env,
+                    SYM_ENTITY_FALL_DISTANCE,
+                    member,
+                    Some(ExpectedField::instance(expected_ty)),
+                )?
+            }
         };
-        let resolved = self.resolve_field_from_mapping(
-            env,
-            SYM_ENTITY_FALL_DISTANCE,
-            member,
-            Some(ExpectedField::instance(expected_ty)),
-        )?;
         let id = resolved.instance_id(SYM_ENTITY_FALL_DISTANCE)?;
         let val = unsafe { env.get_field_unchecked(entity, id, resolved.ty) }
             .map_err(|e| map_local_jni_error(env, e))?;
-        match kind {
-            FallDistanceType::Float => val
+        match resolved.ty {
+            JavaType::Primitive(Primitive::Float) => val
                 .f()
                 .map(f64::from)
                 .map_err(|e| map_local_jni_error(env, e)),
-            FallDistanceType::Double => val.d().map_err(|e| map_local_jni_error(env, e)),
+            JavaType::Primitive(Primitive::Double) => {
+                val.d().map_err(|e| map_local_jni_error(env, e))
+            }
+            _ => Err(signature_mismatch(
+                SYM_ENTITY_FALL_DISTANCE,
+                "expected float (F) or double (D) field descriptor",
+            )),
         }
     }
 
@@ -716,18 +729,22 @@ impl MemberCache {
             JavaType::Primitive(Primitive::Float),
             JavaType::Primitive(Primitive::Boolean),
         ];
-        let member = resolve_method_mapping(self.selection, SYM_GAME_RENDERER_GET_FOV)?;
-        let kind = classify_get_fov(self.selection, &member)?;
-        let ret_ty = match kind {
-            FovReturnType::Double => ReturnType::Primitive(Primitive::Double),
-            FovReturnType::Float => ReturnType::Primitive(Primitive::Float),
+        let resolved = match self.cached_method(SYM_GAME_RENDERER_GET_FOV)? {
+            Some(cached) => cached,
+            None => {
+                let member = resolve_method_mapping(self.selection, SYM_GAME_RENDERER_GET_FOV)?;
+                let ret_ty = match classify_get_fov(self.selection, &member)? {
+                    FovReturnType::Double => ReturnType::Primitive(Primitive::Double),
+                    FovReturnType::Float => ReturnType::Primitive(Primitive::Float),
+                };
+                self.resolve_method_from_mapping(
+                    env,
+                    SYM_GAME_RENDERER_GET_FOV,
+                    member,
+                    Some(ExpectedMethod::instance(&ARGS, ret_ty)),
+                )?
+            }
         };
-        let resolved = self.resolve_method_from_mapping(
-            env,
-            SYM_GAME_RENDERER_GET_FOV,
-            member,
-            Some(ExpectedMethod::instance(&ARGS, ret_ty)),
-        )?;
         let id = resolved.instance_id(SYM_GAME_RENDERER_GET_FOV)?;
         let raw_args = [
             JValue::Object(camera).as_jni(),
@@ -736,12 +753,18 @@ impl MemberCache {
         ];
         let val = unsafe { env.call_method_unchecked(game_renderer, id, resolved.ret, &raw_args) }
             .map_err(|e| map_local_jni_error(env, e))?;
-        match kind {
-            FovReturnType::Double => val
+        match resolved.ret {
+            ReturnType::Primitive(Primitive::Double) => val
                 .d()
                 .map(|d| d as f32)
                 .map_err(|e| map_local_jni_error(env, e)),
-            FovReturnType::Float => val.f().map_err(|e| map_local_jni_error(env, e)),
+            ReturnType::Primitive(Primitive::Float) => {
+                val.f().map_err(|e| map_local_jni_error(env, e))
+            }
+            _ => Err(signature_mismatch(
+                SYM_GAME_RENDERER_GET_FOV,
+                "expected (Camera, float, boolean) -> double|float method descriptor",
+            )),
         }
     }
 
@@ -756,14 +779,37 @@ impl MemberCache {
     ) -> Result<f32> {
         const ARGS: [JavaType; 2] = [JavaType::Object, JavaType::Primitive(Primitive::Float)];
         let ret_ty = ReturnType::Primitive(Primitive::Float);
-        let member = resolve_method_mapping(self.selection, SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
-        let arg_kind = classify_cooldown_percent(self.selection, &member)?;
-        let resolved = self.resolve_method_from_mapping(
-            env,
-            SYM_ITEM_COOLDOWNS_GET_PERCENT,
-            member,
-            Some(ExpectedMethod::instance(&ARGS, ret_ty)),
-        )?;
+        let cached = {
+            let state = self.lock();
+            if state.destroyed {
+                return Err(BridgeError::Disconnected);
+            }
+            state
+                .methods
+                .get(SYM_ITEM_COOLDOWNS_GET_PERCENT)
+                .cloned()
+                .zip(state.cooldown_arg)
+        };
+        let (resolved, arg_kind) = match cached {
+            Some(pair) => pair,
+            None => {
+                let member =
+                    resolve_method_mapping(self.selection, SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
+                let arg_kind = classify_cooldown_percent(self.selection, &member)?;
+                let resolved = self.resolve_method_from_mapping(
+                    env,
+                    SYM_ITEM_COOLDOWNS_GET_PERCENT,
+                    member,
+                    Some(ExpectedMethod::instance(&ARGS, ret_ty)),
+                )?;
+                let mut state = self.lock();
+                if state.destroyed {
+                    return Err(BridgeError::Disconnected);
+                }
+                state.cooldown_arg = Some(arg_kind);
+                (resolved, arg_kind)
+            }
+        };
         let cooldown_id = resolved.instance_id(SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
 
         match arg_kind {
@@ -827,27 +873,37 @@ impl MemberCache {
         packet: &JObject<'_>,
         symbol: &str,
     ) -> Result<f32> {
-        let member = resolve_method_mapping(self.selection, symbol)?;
-        let kind = classify_move_entity_rot(symbol, &member)?;
-        let ret_ty = match kind {
-            MoveEntityRotType::Byte => ReturnType::Primitive(Primitive::Byte),
-            MoveEntityRotType::Float => ReturnType::Primitive(Primitive::Float),
+        let resolved = match self.cached_method(symbol)? {
+            Some(cached) => cached,
+            None => {
+                let member = resolve_method_mapping(self.selection, symbol)?;
+                let ret_ty = match classify_move_entity_rot(symbol, &member)? {
+                    MoveEntityRotType::Byte => ReturnType::Primitive(Primitive::Byte),
+                    MoveEntityRotType::Float => ReturnType::Primitive(Primitive::Float),
+                };
+                self.resolve_method_from_mapping(
+                    env,
+                    symbol,
+                    member,
+                    Some(ExpectedMethod::instance(&[], ret_ty)),
+                )?
+            }
         };
-        let resolved = self.resolve_method_from_mapping(
-            env,
-            symbol,
-            member,
-            Some(ExpectedMethod::instance(&[], ret_ty)),
-        )?;
         let id = resolved.instance_id(symbol)?;
         let val = unsafe { env.call_method_unchecked(packet, id, resolved.ret, &[]) }
             .map_err(|e| map_local_jni_error(env, e))?;
-        match kind {
-            MoveEntityRotType::Byte => val
+        match resolved.ret {
+            ReturnType::Primitive(Primitive::Byte) => val
                 .b()
                 .map(unpack_packet_degrees)
                 .map_err(|e| map_local_jni_error(env, e)),
-            MoveEntityRotType::Float => val.f().map_err(|e| map_local_jni_error(env, e)),
+            ReturnType::Primitive(Primitive::Float) => {
+                val.f().map_err(|e| map_local_jni_error(env, e))
+            }
+            _ => Err(signature_mismatch(
+                symbol,
+                "expected () -> byte|float method descriptor",
+            )),
         }
     }
 

@@ -704,7 +704,7 @@ fn handle_intercept(
     };
     let still_held = !active_holders.is_empty();
 
-    let changed = working_event != orig_event;
+    let changed = !same_event(&orig_event, &working_event);
     if !changed && !still_held {
         return 0;
     }
@@ -796,12 +796,70 @@ fn combine_decision(a: PacketDecision, b: PacketDecision) -> PacketDecision {
     }
 }
 
+fn vec_bits(v: &Vec3) -> [u64; 3] {
+    [v.x, v.y, v.z].map(f64::to_bits)
+}
+
+fn rot_bits(r: &Rotation) -> [u32; 2] {
+    [r.yaw, r.pitch].map(f32::to_bits)
+}
+
+/// Bitwise equality so a server-sent `NaN` left untouched by callbacks counts as unchanged.
+fn same_event(a: &PacketEvent, b: &PacketEvent) -> bool {
+    match (a, b) {
+        (
+            PacketEvent::EntityMotion {
+                entity_id: id_a,
+                velocity: vel_a,
+            },
+            PacketEvent::EntityMotion {
+                entity_id: id_b,
+                velocity: vel_b,
+            },
+        ) => id_a == id_b && vec_bits(vel_a) == vec_bits(vel_b),
+        (
+            PacketEvent::EntityPosition {
+                entity_id: id_a,
+                position: pos_a,
+                rotation: rot_a,
+                on_ground: g_a,
+                teleport: tp_a,
+            },
+            PacketEvent::EntityPosition {
+                entity_id: id_b,
+                position: pos_b,
+                rotation: rot_b,
+                on_ground: g_b,
+                teleport: tp_b,
+            },
+        ) => {
+            (id_a, vec_bits(pos_a), rot_bits(rot_a), g_a, tp_a)
+                == (id_b, vec_bits(pos_b), rot_bits(rot_b), g_b, tp_b)
+        }
+        (
+            PacketEvent::MovePlayer {
+                position: pos_a,
+                rotation: rot_a,
+                on_ground: g_a,
+            },
+            PacketEvent::MovePlayer {
+                position: pos_b,
+                rotation: rot_b,
+                on_ground: g_b,
+            },
+        ) => {
+            pos_a.as_ref().map(vec_bits) == pos_b.as_ref().map(vec_bits)
+                && rot_a.as_ref().map(rot_bits) == rot_b.as_ref().map(rot_bits)
+                && g_a == g_b
+        }
+        _ => false,
+    }
+}
+
 fn validate_mutation(orig: &PacketEvent, mutated: &PacketEvent) -> Result<()> {
     // apply_mutation writes only the mutable parts; anything else would reach later
     // subscribers but never the game. Floats compare bitwise so a NaN sent by the server and
     // left alone by the callback still counts as unchanged.
-    let vec_bits = |v: &Vec3| [v.x, v.y, v.z].map(f64::to_bits);
-    let rot_bits = |r: &Rotation| [r.yaw, r.pitch].map(f32::to_bits);
     match (orig, mutated) {
         (
             PacketEvent::EntityMotion {
@@ -917,7 +975,7 @@ fn apply_mutation<'local>(
             },
             PacketEvent::EntityMotion { velocity, .. },
         ) => {
-            if velocity == orig_vel {
+            if vec_bits(velocity) == vec_bits(orig_vel) {
                 return Ok(None);
             }
             let vec = crate::world::new_vec3(game, *velocity)?;
@@ -947,7 +1005,7 @@ fn apply_mutation<'local>(
         ) => {
             if has_pos
                 && let Some(pos) = position
-                && Some(*pos) != *orig_pos
+                && Some(vec_bits(pos)) != orig_pos.as_ref().map(vec_bits)
             {
                 game.write_fields(
                     packet,
@@ -961,7 +1019,7 @@ fn apply_mutation<'local>(
             }
             if has_rot
                 && let Some(rot) = rotation
-                && Some(*rot) != *orig_rot
+                && Some(rot_bits(rot)) != orig_rot.as_ref().map(rot_bits)
             {
                 game.write_fields(
                     packet,
@@ -1369,6 +1427,7 @@ mod tests {
             position.y = f64::NAN;
         }
         assert!(validate_mutation(&nan_position, &nan_position.clone()).is_ok());
+        assert!(same_event(&nan_position, &nan_position.clone()));
         let nan_motion = PacketEvent::EntityMotion {
             entity_id: 1,
             velocity: Vec3 {
@@ -1378,6 +1437,7 @@ mod tests {
             },
         };
         assert!(validate_mutation(&nan_motion, &nan_motion.clone()).is_ok());
+        assert!(same_event(&nan_motion, &nan_motion.clone()));
         let nan_move = PacketEvent::MovePlayer {
             position: Some(Vec3 {
                 x: f64::NAN,
@@ -1391,6 +1451,12 @@ mod tests {
             on_ground: false,
         };
         assert!(validate_mutation(&nan_move, &nan_move.clone()).is_ok());
+        assert!(same_event(&nan_move, &nan_move.clone()));
+        let mut nan_move_changed = nan_move.clone();
+        if let PacketEvent::MovePlayer { on_ground, .. } = &mut nan_move_changed {
+            *on_ground = true;
+        }
+        assert!(!same_event(&nan_move, &nan_move_changed));
         let no_rot = PacketEvent::MovePlayer {
             position: None,
             rotation: None,

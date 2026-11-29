@@ -265,11 +265,22 @@ impl Session {
                     Ok(())
                 })
             });
-            let dispatcher = dispatcher.clone();
-            resources.push(move |backend| dispatcher.release(backend));
+            let dispatcher_for_release = dispatcher.clone();
+            resources.push(move |backend| dispatcher_for_release.release(backend));
             let timing = timing_hooks.clone();
             let members = members.clone();
-            resources.push(move |backend| timing.release(backend, &members));
+            let dispatcher_for_timing = dispatcher.clone();
+            let backend_for_timing = Arc::downgrade(&arc_backend);
+            resources.push(move |backend| {
+                let backend_arc = backend_for_timing
+                    .upgrade()
+                    .ok_or(BridgeError::Disconnected)?;
+                timing.release(
+                    backend,
+                    &members,
+                    Some((&dispatcher_for_timing, &backend_arc, &members)),
+                )
+            });
             let session_packets = packets.clone();
             resources.push(move |backend| {
                 session_packets.discard_all(backend);

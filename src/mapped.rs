@@ -98,22 +98,9 @@ impl<'local> Mapped<'_, 'local> {
 
     pub(crate) fn client(&mut self) -> Result<JObject<'local>> {
         let symbol = "minecraft.client.get_instance";
-        let class = self.members.class(self.env, "minecraft.client")?;
-        let method = self.members.method(
-            self.env,
-            symbol,
-            ExpectedMethod::static_method(&[], ReturnType::Object),
-        )?;
-        let value = unsafe {
-            self.env.call_static_method_unchecked(
-                &class,
-                method.static_id(symbol)?,
-                ReturnType::Object,
-                &[],
-            )
-        };
-        let client = value
-            .and_then(JValueOwned::l)
+        let client = self
+            .call_static(symbol, &[], ReturnType::Object, &[])?
+            .l()
             .map_err(|error| map_local_jni_error(self.env, error))?;
         require_object(&client, symbol)?;
         Ok(client)

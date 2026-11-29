@@ -3,6 +3,7 @@ use crate::{
     bytecode::{
         HookKey, acquire_timing_binding, bootstrap_class, check_owner, release_timing_binding,
     },
+    dispatch::Dispatcher,
     environment::{fsig, jstr, map_local_jni_error, msig},
     mapped::Mapped,
     members::MemberCache,
@@ -14,7 +15,10 @@ use jvm_link::jni::{
     signature::Primitive,
 };
 use mc_mappings::ResolvedMember;
-use std::{ffi::CStr, sync::Mutex};
+use std::{
+    ffi::CStr,
+    sync::{Arc, Mutex},
+};
 
 pub(crate) const BASE_TICK_RATE: f32 = 20.0;
 pub(crate) const BASE_MS_PER_TICK: f32 = 1000.0 / BASE_TICK_RATE;
@@ -158,37 +162,31 @@ impl TimingHooks {
         result.map(|()| state)
     }
 
-    pub(crate) fn release(&self, backend: &Backend, members: &MemberCache) -> Result<()> {
-        let _timing = TIMING_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut owned = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if !owned.iter().any(|value| *value) {
-            return Ok(());
-        }
-        backend.with_env(|env| {
-            Ok((|| {
-                let state_class =
-                    bootstrap_class(env, STATE, include_bytes!("McBridgeTiming.class"))?;
-                for hook in [TimingHook::Tick, TimingHook::Fov] {
-                    let owned = &mut owned[hook as usize];
-                    if !*owned {
-                        continue;
-                    }
-                    let owner = hook.owner(env, members)?;
-                    let state = state_for(env, &state_class, &owner, c"get")?;
-                    if owners(env, &state)? <= 1 {
-                        if let TimingHook::Tick = hook {
-                            // The timer keeps the slower of itself and the level rate, so the
-                            // vanilla interval alone restores vanilla speed.
-                            let mut game = Mapped { env, members };
-                            let client = game.client()?;
-                            let timer = game.field_object(&client, "minecraft.client.timer")?;
-                            game.write_fields(
-                                &timer,
-                                Primitive::Float,
-                                [(MS_PER_TICK, BASE_MS_PER_TICK.into())],
-                            )?;
+    pub(crate) fn release(
+        &self,
+        backend: &Backend,
+        members: &MemberCache,
+        on_game_thread: Option<(&Arc<Dispatcher>, &Arc<Backend>, &Arc<MemberCache>)>,
+    ) -> Result<()> {
+        for hook in [TimingHook::Tick, TimingHook::Fov] {
+            let mut reset_on_game_thread = false;
+            {
+                let _timing = TIMING_LOCK
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut owned = self.0.lock().unwrap_or_else(|error| error.into_inner());
+                if !owned[hook as usize] {
+                    continue;
+                }
+                let done = backend.with_env(|env| {
+                    Ok((|| {
+                        let state_class =
+                            bootstrap_class(env, STATE, include_bytes!("McBridgeTiming.class"))?;
+                        let owner = hook.owner(env, members)?;
+                        let state = state_for(env, &state_class, &owner, c"get")?;
+                        if owners(env, &state)? > 1 {
+                            change_owners(env, &state, -1)?;
+                            return Ok(true);
                         }
                         env.call_method(
                             &state,
@@ -197,17 +195,69 @@ impl TimingHooks {
                             &[],
                         )
                         .map_err(|error| map_local_jni_error(env, error))?;
+                        if let TimingHook::Tick = hook {
+                            if on_game_thread.is_some() {
+                                // Drop timing locks before waiting on the game thread.
+                                return Ok(false);
+                            }
+                            let mut game = Mapped { env, members };
+                            let client = game.client()?;
+                            reset_timer(&mut game, &client)?;
+                        }
                         release_timing_binding(backend, env, &owner, hook.hook_key())?;
                         remove_state(env, &state_class, &owner)?;
-                    } else {
-                        change_owners(env, &state, -1)?;
-                    }
-                    *owned = false;
+                        Ok(true)
+                    })())
+                })??;
+                if done {
+                    owned[hook as usize] = false;
+                } else {
+                    reset_on_game_thread = true;
                 }
-                Ok(())
-            })())
-        })?
+            }
+            if reset_on_game_thread {
+                let (dispatcher, backend_arc, members_arc) =
+                    on_game_thread.expect("game-thread dispatch requested");
+                let reset_res =
+                    dispatcher.run_internal(backend_arc, members_arc, |env, members, client| {
+                        reset_timer(&mut Mapped { env, members }, client)
+                    });
+                let _timing = TIMING_LOCK
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut owned = self.0.lock().unwrap_or_else(|error| error.into_inner());
+                if owned[hook as usize] {
+                    backend.with_env(|env| {
+                        Ok((|| {
+                            let state_class = bootstrap_class(
+                                env,
+                                STATE,
+                                include_bytes!("McBridgeTiming.class"),
+                            )?;
+                            let owner = hook.owner(env, members)?;
+                            release_timing_binding(backend, env, &owner, hook.hook_key())?;
+                            remove_state(env, &state_class, &owner)?;
+                            Ok(())
+                        })())
+                    })??;
+                    owned[hook as usize] = false;
+                }
+                reset_res?;
+            }
+        }
+        Ok(())
     }
+}
+
+fn reset_timer(game: &mut Mapped<'_, '_>, client: &JObject<'_>) -> Result<()> {
+    // The timer keeps the slower of itself and the level rate, so the
+    // vanilla interval alone restores vanilla speed.
+    let timer = game.field_object(client, "minecraft.client.timer")?;
+    game.write_fields(
+        &timer,
+        Primitive::Float,
+        [(MS_PER_TICK, BASE_MS_PER_TICK.into())],
+    )
 }
 
 fn configure_tick(
