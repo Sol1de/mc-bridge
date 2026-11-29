@@ -76,7 +76,7 @@ foreach ($buildProfile in @('debug', 'release')) {
         $call = $releaseTest.CargoCalls[$i]
         if ($call[0] -ne $expected[$i] -or $call -notcontains '--locked') { throw 'Validation command changed' }
         if (($call -contains '--release') -ne ($buildProfile -eq 'release' -and $expected[$i] -ne 'package')) { throw 'Incorrect validation profile' }
-        if (($call -contains 'tests/ingame-agent/Cargo.toml') -ne ($i -ge 4)) { throw 'In-game agent check missing' }
+        if (($call -contains 'tests/ingame-harness/Cargo.toml') -ne ($i -ge 4)) { throw 'In-game harness check missing' }
     }
     Write-Host "PASS: validation $buildProfile"
 }

@@ -1,6 +1,6 @@
-# In-game test harness (`tests/ingame-agent`)
+# In-game test harness (`tests/ingame-harness`)
 
-`tests/ingame-agent` builds a standalone Windows x64 `cdylib` (`mc_bridge_ingame_agent.dll`,
+`tests/ingame-harness` builds a standalone Windows x64 `cdylib` (`mc_bridge_ingame_harness.dll`,
 `publish = false`) that exercises every operation in `spec/api/*.md` and `spec/core/threading.md`
 inside a running Minecraft Java 21 client across all ten configurations:
 
@@ -13,16 +13,16 @@ inside a running Minecraft Java 21 client across all ten configurations:
 ## 1. Build the agent DLL
 
 ```powershell
-cargo build --manifest-path tests/ingame-agent/Cargo.toml --target-dir target --release --locked
+cargo build --manifest-path tests/ingame-harness/Cargo.toml --target-dir target --release --locked
 ```
 
-Output: `target/release/mc_bridge_ingame_agent.dll` (or `target/debug/mc_bridge_ingame_agent.dll`).
+Output: `target/release/mc_bridge_ingame_harness.dll` (or `target/debug/mc_bridge_ingame_harness.dll`).
 
 ## 2. Launch and inject
 
 1. Launch the target Minecraft profile **normally** (no `-agentpath`, no extra JVM arguments).
 2. Stay on the **title screen**.
-3. Inject `mc_bridge_ingame_agent.dll` into the `javaw.exe` / `java.exe` process using an external
+3. Inject `mc_bridge_ingame_harness.dll` into the `javaw.exe` / `java.exe` process using an external
    Windows DLL injector (not shipped in this repository).
 4. `DllMain` (`DLL_PROCESS_ATTACH`) starts a background watcher thread without blocking under the
    OS loader lock.

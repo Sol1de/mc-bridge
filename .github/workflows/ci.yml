@@ -41,7 +41,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo fmt --check --manifest-path tests/java21-host/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo fmt --check --manifest-path tests/ingame-agent/Cargo.toml
+          cargo fmt --check --manifest-path tests/ingame-harness/Cargo.toml
       - name: Lint, test, document and package
         run: ./.github/scripts/validate.ps1 -BuildProfile '${{ matrix.profile }}'
       - name: Java 21 host with checked JNI

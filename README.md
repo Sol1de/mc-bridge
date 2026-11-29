@@ -22,7 +22,7 @@ changes, including after setting the scale on the title screen.
 - `src/api/` — public façade types and `Session` operations, mirroring `spec/api/`
 - `src/runtime/` — crate-private JVM/JNI/JVMTI plumbing (`assets`, `backend`, `lifecycle`, `dispatch`, `probe`, `world_cache`, `jni/`, `hooks/`, `packets/`)
 - `spec/` — frozen API catalog and integration contracts
-- `tests/` — Java 21 technical host (`java21-host`) and in-game validation agent (`ingame-agent`)
+- `tests/` — Java 21 technical host (`java21-host`) and in-game validation harness (`ingame-harness`)
 
 ## Specification
 

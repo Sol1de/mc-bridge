@@ -135,7 +135,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mc-bridge-ingame-agent"
+name = "mc-bridge-ingame-harness"
 version = "0.0.0"
 dependencies = [
  "mc-bridge",
