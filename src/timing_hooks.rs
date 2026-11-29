@@ -64,11 +64,22 @@ impl TimingHook {
 }
 
 #[derive(Default)]
-pub(crate) struct TimingHooks(Mutex<[bool; 2]>);
+struct TimingState {
+    owned: [bool; 2],
+    reset_timer_pending: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct TimingHooks(Mutex<TimingState>);
 
 impl TimingHooks {
     pub(crate) fn check_tick_error(&self, env: &mut Env<'_>, members: &MemberCache) -> Result<()> {
-        if !self.0.lock().unwrap_or_else(|error| error.into_inner())[TimingHook::Tick as usize] {
+        if !self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .owned[TimingHook::Tick as usize]
+        {
             return Ok(());
         }
         let owner = TimingHook::Tick.owner(env, members)?;
@@ -105,11 +116,11 @@ impl TimingHooks {
         let _timing = TIMING_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let mut owned = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let owned = &mut owned[hook as usize];
+        let mut state_guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let idx = hook as usize;
         let method = hook.method(members)?;
         let owner = members.class_by_runtime_name(env, method.owner)?;
-        if *owned {
+        if state_guard.owned[idx] {
             // The first acquire defined and build-checked the class; skip that on every read.
             let state_class = env
                 .find_class(jstr(STATE))
@@ -126,7 +137,7 @@ impl TimingHooks {
                 });
             }
             change_owners(env, &state, 1)?;
-            *owned = true;
+            state_guard.owned[idx] = true;
             return Ok(state);
         }
 
@@ -150,10 +161,10 @@ impl TimingHooks {
             )?;
             bound = true;
             change_owners(env, &state, 1)?;
-            *owned = true;
+            state_guard.owned[idx] = true;
             Ok(())
         })();
-        if result.is_err() && !*owned {
+        if result.is_err() && !state_guard.owned[idx] {
             if bound {
                 let _ = release_timing_binding(backend, env, &owner, hook.hook_key());
             }
@@ -168,14 +179,41 @@ impl TimingHooks {
         members: &MemberCache,
         on_game_thread: Option<(&Arc<Dispatcher>, &Arc<Backend>, &Arc<MemberCache>)>,
     ) -> Result<()> {
+        if self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .reset_timer_pending
+        {
+            match on_game_thread {
+                Some((dispatcher, backend_arc, members_arc)) => {
+                    dispatcher.run_internal(backend_arc, members_arc, |env, members, client| {
+                        reset_timer_if_unowned(env, members, client)
+                    })?;
+                }
+                None => {
+                    backend.with_env(|env| {
+                        Ok((|| {
+                            let client = Mapped { env, members }.client()?;
+                            reset_timer_if_unowned(env, members, &client)
+                        })())
+                    })??;
+                }
+            }
+            self.0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .reset_timer_pending = false;
+        }
+
         for hook in [TimingHook::Tick, TimingHook::Fov] {
             let mut reset_on_game_thread = false;
             {
                 let _timing = TIMING_LOCK
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let mut owned = self.0.lock().unwrap_or_else(|error| error.into_inner());
-                if !owned[hook as usize] {
+                let mut state_guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+                if !state_guard.owned[hook as usize] {
                     continue;
                 }
                 let done = backend.with_env(|env| {
@@ -210,7 +248,7 @@ impl TimingHooks {
                     })())
                 })??;
                 if done {
-                    owned[hook as usize] = false;
+                    state_guard.owned[hook as usize] = false;
                 } else {
                     reset_on_game_thread = true;
                 }
@@ -225,8 +263,8 @@ impl TimingHooks {
                 let _timing = TIMING_LOCK
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let mut owned = self.0.lock().unwrap_or_else(|error| error.into_inner());
-                if owned[hook as usize] {
+                let mut state_guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+                if state_guard.owned[hook as usize] {
                     backend.with_env(|env| {
                         Ok((|| {
                             let state_class = bootstrap_class(
@@ -240,13 +278,33 @@ impl TimingHooks {
                             Ok(())
                         })())
                     })??;
-                    owned[hook as usize] = false;
+                    state_guard.owned[hook as usize] = false;
+                    // Retry timer reset on a later disconnect if the game thread timed out.
+                    if reset_res.is_err() {
+                        state_guard.reset_timer_pending = true;
+                    }
                 }
                 reset_res?;
             }
         }
         Ok(())
     }
+}
+
+fn reset_timer_if_unowned(
+    env: &mut Env<'_>,
+    members: &MemberCache,
+    client: &JObject<'_>,
+) -> Result<()> {
+    let owner = TimingHook::Tick.owner(env, members)?;
+    let state_class = env
+        .find_class(jstr(STATE))
+        .map_err(|error| map_local_jni_error(env, error))?;
+    let state = state_for(env, &state_class, &owner, c"get")?;
+    if !state.is_null() && owners(env, &state)? > 0 {
+        return Ok(());
+    }
+    reset_timer(&mut Mapped { env, members }, client)
 }
 
 fn reset_timer(game: &mut Mapped<'_, '_>, client: &JObject<'_>) -> Result<()> {

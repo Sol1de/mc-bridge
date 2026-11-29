@@ -317,13 +317,31 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
         assert_eq!(*events.lock().unwrap(), vec!["tick:2", "frame:0.875"]);
         events.lock().unwrap().clear();
 
+        // A second mc-bridge copy must fail ownership before retransforming and wiping active hooks.
+        let other_copy = unsafe { crate::session::Bridge::connect() }.unwrap();
+        assert!(matches!(
+            other_copy.set_tick_scale(2.0),
+            Err(crate::error::BridgeError::UnsupportedEnvironment { .. })
+        ));
+        assert!(matches!(
+            other_copy.camera(),
+            Err(crate::error::BridgeError::UnsupportedEnvironment { .. })
+        ));
+        other_copy.disconnect().unwrap();
+        call_stage(1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["pre", "tick:3", "frame:0.625"]
+        );
+        events.lock().unwrap().clear();
+
         // 2. Composition with TimingHooks (set_tick_scale + camera on same Minecraft & GameRenderer).
         session.set_tick_scale(2.0).unwrap();
         assert_eq!(session.camera().unwrap().unwrap().fov_degrees, 90.0);
         call_stage(1);
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["pre", "tick:3", "frame:0.625"]
+            vec!["pre", "tick:4", "frame:0.625"]
         );
         events.lock().unwrap().clear();
 
@@ -332,7 +350,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
             .subscribe_ticks(|_| panic!("boom inside tick callback"))
             .unwrap();
         call_stage(0);
-        assert_eq!(*events.lock().unwrap(), vec!["tick:4"]);
+        assert_eq!(*events.lock().unwrap(), vec!["tick:5"]);
         events.lock().unwrap().clear();
         let err = panic_sub
             .take_error()
@@ -374,7 +392,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
         frame_sub.unsubscribe().unwrap();
         events.lock().unwrap().clear();
         call_stage(1);
-        assert_eq!(*events.lock().unwrap(), vec!["tick:7"]);
+        assert_eq!(*events.lock().unwrap(), vec!["tick:8"]);
         events.lock().unwrap().clear();
         tick_sub.unsubscribe().unwrap();
         call_stage(1);
@@ -448,6 +466,56 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
         session.disconnect().unwrap();
         assert!(matches!(session.user(), Err(BridgeError::Disconnected)));
         assert_eq!(session.state(), SessionState::Disconnected);
+
+        // Retry timer reset after a failed game-thread dispatch without clobbering a new owner.
+        {
+            let sa = unsafe { crate::session::Bridge::connect() }.unwrap();
+            let sb = unsafe { crate::session::Bridge::connect() }.unwrap();
+            let closed_dispatcher = Arc::new(crate::dispatch::Dispatcher::default());
+            closed_dispatcher.release(&sa.backend).unwrap();
+            let members = sa.members_arc().unwrap();
+
+            sa.set_tick_scale(2.0).unwrap();
+            assert!(matches!(
+                sa.timing_hooks.release(
+                    &sa.backend,
+                    members,
+                    Some((&closed_dispatcher, &sa.backend, members)),
+                ),
+                Err(crate::error::BridgeError::Cancelled)
+            ));
+            assert_eq!(sb.tick_scale().unwrap(), 2.0);
+            sa.timing_hooks
+                .release(
+                    &sa.backend,
+                    members,
+                    Some((&sa.dispatcher, &sa.backend, members)),
+                )
+                .unwrap();
+            assert_eq!(sb.tick_scale().unwrap(), 1.0);
+
+            sa.set_tick_scale(2.0).unwrap();
+            assert!(matches!(
+                sa.timing_hooks.release(
+                    &sa.backend,
+                    members,
+                    Some((&closed_dispatcher, &sa.backend, members)),
+                ),
+                Err(crate::error::BridgeError::Cancelled)
+            ));
+            sb.set_tick_scale(4.0).unwrap();
+            sa.timing_hooks
+                .release(
+                    &sa.backend,
+                    members,
+                    Some((&sa.dispatcher, &sa.backend, members)),
+                )
+                .unwrap();
+            assert_eq!(sb.tick_scale().unwrap(), 4.0);
+
+            sb.disconnect().unwrap();
+            sa.disconnect().unwrap();
+        }
 
         // 7. Reconnect reinstalls cleanly; foreign-thread disconnect drains running callback safely.
         let session2 = Arc::new(unsafe { Bridge::connect() }.unwrap());

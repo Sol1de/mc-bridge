@@ -248,14 +248,26 @@ impl ClassRegistry {
         if let Some(idx) = self.find_class_index(env, owner)? {
             return Ok((idx, false));
         }
-        let mut jvmti = open_jvmti(backend)?;
-        let original = capture(&mut jvmti, owner, runtime_name);
-        let close_res = jvmti.close().map_err(map_jvm_error);
-        let original = original?;
-        close_res?;
-        let global = env
-            .new_global_ref(owner)
-            .map_err(|e| map_local_jni_error(env, e))?;
+        // Claim ownership before retransforming so another copy's active hooks are never wiped.
+        check_owner(env)?;
+        let captured = (|| {
+            let mut jvmti = open_jvmti(backend)?;
+            let original = capture(&mut jvmti, owner, runtime_name);
+            let close_res = jvmti.close().map_err(map_jvm_error);
+            let original = original?;
+            close_res?;
+            let global = env
+                .new_global_ref(owner)
+                .map_err(|e| map_local_jni_error(env, e))?;
+            Ok((original, global))
+        })();
+        let (original, global) = match captured {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.release_owner_if_idle(env);
+                return Err(err);
+            }
+        };
         self.classes.push(ClassEntry {
             class: global,
             runtime_name: runtime_name.to_owned(),

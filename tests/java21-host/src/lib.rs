@@ -13,6 +13,9 @@ use mc_bridge::{
 #[path = "../../../src/bytecode.rs"]
 mod bytecode;
 #[allow(dead_code)]
+#[path = "../../../src/client_state.rs"]
+mod client_state;
+#[allow(dead_code)]
 #[path = "../../../src/dispatch.rs"]
 mod dispatch;
 #[path = "../../../src/environment.rs"]
@@ -50,7 +53,7 @@ mod world;
 use environment::Environment;
 use error::{BridgeError, Result};
 use input::Key;
-use player::{EntitySnapshot, GameMode, Vec3};
+use player::{EntitySnapshot, GameMode, Rotation, Vec3};
 use session::Session;
 use world::EntityHandle;
 
