@@ -622,7 +622,7 @@ public final class SessionHost {
         assertSupported("1.21 standard forge", new ClassLoader[]{forge121Game},
                 "1.21", "standard", "forge", "net/minecraft/client/User");
 
-        // 1.21 Standard Forge regression (MB-30): Minecraft class also visible on system classloader
+        // 1.21 Standard Forge regression: Minecraft class also visible on system classloader
         // must NOT be loaded by Bridge::connect into AppClassLoader.
         Path outputRoot = Path.of(args[1]);
         Path shadowClass = outputRoot.resolve("net/minecraft/client/Minecraft.class");
@@ -794,7 +794,7 @@ public final class SessionHost {
                 new ClassLoader[]{splitA, splitB},
                 true, "1.21", "standard", "none", "version.json", "fgo");
 
-        // 3. Existing MB-2 session lifecycle, exception, busy disconnect, and cleanup checks
+        // 3. Session lifecycle, exception, busy disconnect, and cleanup checks
         // inside a valid fixture environment.
         ClassLoader lifecycleLoader = loaderWith(app, versionJson("1.21"), "fgo");
         preload(lifecycleLoader, "fgo");
@@ -831,7 +831,7 @@ public final class SessionHost {
             }
         });
 
-        // 4. MB-4 member resolution, signature checks, version-scoped symbols, version-specific
+        // 4. Member resolution, signature checks, version-scoped symbols, version-specific
         // type conversions, and session / classloader cache isolation & invalidation.
         runMemberResolutionTests(app);
         var playerFixtures = java.nio.file.Path.of(args[1]).resolve("player");

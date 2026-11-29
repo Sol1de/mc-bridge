@@ -842,9 +842,9 @@ mod tests {
         ("1.21.11", Launcher::Lunar, Loader::Fabric),
     ];
 
-    const SYMBOLS_MD: &str = include_str!("../../../../spec/integration/symbols.md");
+    const SYMBOLS_MD: &str = include_str!("../../../../docs/reference/symbols.md");
 
-    /// Extracts every `minecraft.<id>` token referenced in `spec/integration/symbols.md`.
+    /// Extracts every `minecraft.<id>` token referenced in `docs/reference/symbols.md`.
     fn extract_spec_class_ids(markdown: &str) -> Vec<String> {
         let mut out = Vec::new();
         for line in markdown.lines() {
@@ -875,20 +875,20 @@ mod tests {
         );
         assert_eq!(report.configurations.len(), MATRIX.len());
 
-        // Cross-check every common class listed in spec/integration/symbols.md plus the 2
+        // Cross-check every common class listed in docs/reference/symbols.md plus the 2
         // 1.21.11-only scoped classes against mc-mappings' catalog.
         let spec_common_classes = extract_spec_class_ids(SYMBOLS_MD);
         assert_eq!(
             spec_common_classes.len(),
             77,
-            "spec/integration/symbols.md must list 77 common classes"
+            "docs/reference/symbols.md must list 77 common classes"
         );
         let catalog_classes: HashSet<&str> =
             ds.catalog.classes.iter().map(|c| c.as_str()).collect();
         for cls in &spec_common_classes {
             assert!(
                 catalog_classes.contains(cls.as_str()),
-                "spec class {cls} missing from mc-mappings catalog"
+                "documented class {cls} missing from mc-mappings catalog"
             );
         }
         let expected_scoped_classes = [
@@ -898,7 +898,7 @@ mod tests {
         for cls in expected_scoped_classes {
             assert!(
                 SYMBOLS_MD.contains(&cls["minecraft.".len()..]),
-                "spec/integration/symbols.md missing scoped class {cls}"
+                "docs/reference/symbols.md missing scoped class {cls}"
             );
             assert!(catalog_classes.contains(cls));
         }
@@ -907,7 +907,7 @@ mod tests {
             spec_common_classes.len() + expected_scoped_classes.len()
         );
 
-        // Verify every scoped symbol in mc-mappings matches spec/integration/symbols.md
+        // Verify every scoped symbol in mc-mappings matches docs/reference/symbols.md
         // (8 in 1.21 only, 12 in 1.21.11 only = 20 total).
         let expected_121_only: HashSet<&str> = [
             "minecraft.set_entity_motion_packet.get_xa",
@@ -953,7 +953,7 @@ mod tests {
         assert_eq!(actual_121_only, expected_121_only);
         assert_eq!(actual_12111_only, expected_12111_only);
 
-        // Verify the total member count in spec/integration/symbols.md's common table matches
+        // Verify the total member count in docs/reference/symbols.md's common table matches
         // the common (non-scoped, non-version-specific-type) field + method count.
         let mut spec_common_members = 0usize;
         for line in SYMBOLS_MD.lines() {
@@ -1042,7 +1042,7 @@ mod tests {
                 }
             }
 
-            // Expected per-version counts from spec/integration/symbols.md.
+            // Expected per-version counts from docs/reference/symbols.md.
             match version {
                 "1.21" => {
                     assert_eq!((classes, fields, methods), (77, 90, 175));

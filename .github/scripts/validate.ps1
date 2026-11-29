@@ -15,7 +15,7 @@ cargo doc --no-deps @cargoArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cargo package --locked
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-# The in-game harness only runs inside a local game (spec/integration/ingame.md); CI keeps it lint-clean and unit-tested.
+# The in-game harness only runs inside a local game (docs/testing/ingame-harness.md); CI keeps it lint-clean and unit-tested.
 cargo clippy --all-targets --manifest-path tests/ingame-harness/Cargo.toml @cargoArgs -- -D warnings
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cargo test --manifest-path tests/ingame-harness/Cargo.toml @cargoArgs

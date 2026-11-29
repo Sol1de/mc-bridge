@@ -6,8 +6,7 @@ license = "MIT"
 description = "Minecraft facade for native code running inside a Java 21 JVM on Windows x64"
 repository = "https://github.com/Sol1de/mc-bridge"
 readme = "README.md"
-# Not on crates.io until MB-11 validates v1; the CI publish job skips it while this is set.
-publish = false
+exclude = [".github/"]
 
 [dependencies]
 jvm-link = { version = "0.2.0", features = ["jvmti"] }

@@ -1,46 +1,67 @@
-# mc-mappings symbols
+# `mc-mappings` Symbol Appendix
 
-Checked on 2026-11-11 against the generated mappings of all ten configurations (standard and
-Lunar), with the mc-mappings export and audit. mc-mappings `data_version` 3 (`schema_version` 2)
-provides all of them; their Mojang names and types are the generator input
-`mc_mappings_generator/consumers/mc_mappings/catalog-v1.json`.
+Complete catalog of every semantic `mc-mappings` identifier used by `mc-bridge`, provided by
+`mc-mappings` `0.1.1` (`data_version` 3, `schema_version` 2) across all ten supported
+configurations.
+
+> **Automated audit:** This file is compiled into the Rust unit test suite
+> (`src/runtime/jni/members/cache.rs`, test
+> `audit_all_spec_symbols_resolve_across_all_ten_matrix_configurations`), which verifies that every
+> class and member listed below resolves with a valid JNI descriptor across all ten profiles and
+> matches `mc-mappings`'s catalog counts exactly.
+
+---
 
 ## Symbol count
 
 | Group | Classes | Fields | Methods |
-| --- | --- | --- | --- |
-| mc-mappings `data_version` 1 (before this revision) | 19 | 13 | 36 |
-| Added, common to every configuration (verified) | 58 | 76 | 127 |
-| Added, same symbol with a version-specific type | 0 | 1 | 4 |
-| Added, 1.21 only | 0 | 0 | 8 |
-| Added, 1.21.11 only | 2 | 0 | 10 |
-| **Total per 1.21 profile** | **77** | **90** | **175** |
-| **Total per 1.21.11 profile** | **79** | **90** | **177** |
+| --- | :---: | :---: | :---: |
+| Base (`data_version` 1) | 19 | 13 | 36 |
+| Common across all 10 configurations | 58 | 76 | 127 |
+| Common with version-specific JNI type | 0 | 1 | 4 |
+| Scoped to Minecraft `1.21` only | 0 | 0 | 8 |
+| Scoped to Minecraft `1.21.11` only | 2 | 0 | 10 |
+| **Total per `1.21` profile** | **77** | **90** | **175** |
+| **Total per `1.21.11` profile** | **79** | **90** | **177** |
+
+---
 
 ## Version-dependent symbols
 
-1. **Same symbol, version-specific type**: the profile of each version carries its own type.
-   `entity.fall_distance` (`float` 1.21, `double` 1.21.11),
-   `game_renderer.get_fov` (returns `double` / `float`),
-   `item_cooldowns.get_cooldown_percent` (`(Item, float)` / `(ItemStack, float)`),
-   `move_entity_packet.get_y_rot` and `get_x_rot` (`getyRot()`/`getxRot()` returning `byte` in
-   1.21, `getYRot()`/`getXRot()` returning `float` in 1.21.11). mc-bridge converts the value
-   according to the resolved descriptor.
-2. **Version-scoped symbols** (mc-mappings `catalog.scoped`): they exist in one Minecraft version
-   only, and resolving them in the other one gives `AbsentInVersion`. They decode packet content
-   whose structure changed:
-   - 1.21 only: `set_entity_motion_packet.get_xa/get_ya/get_za` (velocity),
-     `teleport_entity_packet.get_x/get_y/get_z/get_y_rot/get_x_rot`.
-   - 1.21.11 only: `set_entity_motion_packet.get_movement`, `teleport_entity_packet.change`,
-     `teleport_entity_packet.relatives`, `position_move_rotation` (class) `.position/.y_rot/.x_rot`,
-     `entity_position_sync_packet` (class) `.id/.values/.on_ground`,
-     `client_packet_listener.handle_entity_position_sync`.
+### 1. Same symbol, version-specific type
+
+Each profile carries the JNI descriptor for its Minecraft version; `MemberCache` inspects the
+resolved descriptor and converts the value automatically:
+
+| Symbol | Minecraft `1.21` | Minecraft `1.21.11` |
+| --- | --- | --- |
+| `entity.fall_distance` | `float` field | `double` field |
+| `game_renderer.get_fov` | returns `double` | returns `float` |
+| `item_cooldowns.get_cooldown_percent` | `(Item, float)` | `(ItemStack, float)` |
+| `move_entity_packet.get_y_rot` / `get_x_rot` | `getyRot()` / `getxRot()` returning `byte` | `getYRot()` / `getXRot()` returning `float` |
+
+### 2. Version-scoped symbols (`catalog.scoped`)
+
+These symbols exist in only one Minecraft version (`ResolveError::AbsentInVersion` in the other is
+expected and checked via `MemberCache::is_symbol_in_version`):
+
+- **Minecraft `1.21` only (8 methods):**
+  - `set_entity_motion_packet.get_xa`, `get_ya`, `get_za`
+  - `teleport_entity_packet.get_x`, `get_y`, `get_z`, `get_y_rot`, `get_x_rot`
+- **Minecraft `1.21.11` only (2 classes, 10 methods):**
+  - `set_entity_motion_packet.get_movement`
+  - `teleport_entity_packet.change`, `teleport_entity_packet.relatives`
+  - `position_move_rotation` (class): `.position`, `.y_rot`, `.x_rot`
+  - `entity_position_sync_packet` (class): `.id`, `.values`, `.on_ground`
+  - `client_packet_listener.handle_entity_position_sync`
+
+---
 
 ## Common symbols (all ten configurations)
 
-Mojang classes are relative to `net/minecraft/` (`com/mojang/` for `blaze3d`). `→` gives the
-1.21.11 Mojang name when Mojang renamed the member (same semantic id). Every `data_version` 1
-symbol keeps its id. Classes without members are declaring or parameter classes.
+Mojang class paths are relative to `net/minecraft/` (`com/mojang/` for `blaze3d`). An arrow (`→`)
+indicates a Mojang rename between `1.21` and `1.21.11` under the same semantic identifier. Classes
+with `—` have no directly accessed members (used as declaring, parameter, or `instanceof` types).
 
 | Id | Mojang class | Members |
 | --- | --- | --- |
@@ -121,9 +142,3 @@ symbol keeps its id. Classes without members are declaring or parameter classes.
 | `minecraft.move_entity_packet` | `network/protocol/game/ClientboundMoveEntityPacket` | `getEntity()`, `getXa()`, `getYa()`, `getZa()`, `hasPosition()`, `hasRotation()`, `isOnGround()` |
 | `minecraft.vec_delta_codec` | `network/protocol/game/VecDeltaCodec` | `decode()` |
 | `minecraft.move_player_packet` | `network/protocol/game/ServerboundMovePlayerPacket` | `x`, `y`, `z`, `yRot`, `xRot`, `onGround`, `hasPos`, `hasRot` |
-
-## Tests
-
-| Test | Expected |
-| --- | --- |
-| mc-mappings | every `minecraft.*` symbol of the appendix is in the mc-mappings catalog and resolves on every configuration of the versions it exists in (audit) |
