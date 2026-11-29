@@ -16,7 +16,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
@@ -28,7 +28,6 @@ type Job = Box<dyn FnOnce(bool) + Send>;
 static JOBS: LazyLock<Mutex<HashMap<i64, (u64, Job)>>> = LazyLock::new(Mutex::default);
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 static NEXT_DISPATCHER_ID: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) struct Dispatcher {
     id: u64,
@@ -212,11 +211,6 @@ impl Dispatcher {
         }
     }
 
-    #[allow(dead_code)] // Used by technical host tests.
-    pub(crate) fn active_callbacks() -> usize {
-        ACTIVE_CALLBACKS.load(Ordering::SeqCst)
-    }
-
     pub(crate) fn release(&self, backend: &Backend) -> Result<()> {
         self.released.store(true, Ordering::SeqCst);
         let mut slot = self
@@ -238,6 +232,19 @@ impl Dispatcher {
             })?;
         }
         Ok(())
+    }
+
+    pub(crate) fn clear_task_class(&self, backend: &Backend) {
+        let mut slot = self
+            .task_class
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_some() {
+            let _ = backend.with_env(|_| {
+                slot.take();
+                Ok(())
+            });
+        }
     }
 }
 
@@ -274,23 +281,7 @@ impl Drop for Pending {
     }
 }
 
-struct CallbackGuard;
-
-impl CallbackGuard {
-    fn enter() -> Self {
-        ACTIVE_CALLBACKS.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for CallbackGuard {
-    fn drop(&mut self) {
-        ACTIVE_CALLBACKS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 extern "system" fn complete(_: *mut sys::JNIEnv, _: sys::jclass, id: sys::jlong) {
-    let _guard = CallbackGuard::enter();
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let job = JOBS
             .lock()

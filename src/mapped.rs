@@ -1,5 +1,5 @@
 use crate::{
-    BridgeError, Result,
+    BridgeError, Result, Vec3,
     environment::{jstr, map_local_jni_error, msig},
     members::{ExpectedField, ExpectedMethod, MemberCache},
 };
@@ -98,22 +98,9 @@ impl<'local> Mapped<'_, 'local> {
 
     pub(crate) fn client(&mut self) -> Result<JObject<'local>> {
         let symbol = "minecraft.client.get_instance";
-        let class = self.members.class(self.env, "minecraft.client")?;
-        let method = self.members.method(
-            self.env,
-            symbol,
-            ExpectedMethod::static_method(&[], ReturnType::Object),
-        )?;
-        let value = unsafe {
-            self.env.call_static_method_unchecked(
-                &class,
-                method.static_id(symbol)?,
-                ReturnType::Object,
-                &[],
-            )
-        };
-        let client = value
-            .and_then(JValueOwned::l)
+        let client = self
+            .call_static(symbol, &[], ReturnType::Object, &[])?
+            .l()
             .map_err(|error| map_local_jni_error(self.env, error))?;
         require_object(&client, symbol)?;
         Ok(client)
@@ -159,9 +146,25 @@ impl<'local> Mapped<'_, 'local> {
         object: &JObject<'_>,
         symbol: &str,
     ) -> Result<JObject<'local>> {
-        self.call(object, symbol, &[], ReturnType::Object, &[])?
-            .l()
-            .map_err(|error| map_local_jni_error(self.env, error))
+        self.call_object_args(object, symbol, &[], &[])
+    }
+
+    pub(crate) fn call_object_args<const N: usize>(
+        &mut self,
+        object: &JObject<'_>,
+        symbol: &str,
+        types: &[JavaType; N],
+        args: &[JValue<'_>; N],
+    ) -> Result<JObject<'local>> {
+        self.call(
+            object,
+            symbol,
+            types,
+            ReturnType::Object,
+            &args.each_ref().map(JValue::as_jni),
+        )?
+        .l()
+        .map_err(|error| map_local_jni_error(self.env, error))
     }
 
     pub(crate) fn call_static(
@@ -203,6 +206,14 @@ impl<'local> Mapped<'_, 'local> {
         let result = value.try_to_string(self.env);
         self.env.delete_local_ref(value);
         result.map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    pub(crate) fn vec3(&mut self, object: &JObject<'_>) -> Result<Vec3> {
+        Ok(Vec3 {
+            x: self.field_double(object, "minecraft.vec3.x")?,
+            y: self.field_double(object, "minecraft.vec3.y")?,
+            z: self.field_double(object, "minecraft.vec3.z")?,
+        })
     }
 
     pub(crate) fn external_object(

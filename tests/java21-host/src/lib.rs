@@ -10,6 +10,12 @@ use mc_bridge::{
 // verify `Session::with_env`, `Session::with_loaded_class`, and `describe_throwable` without
 // exposing JNI or obfuscated names in mc-bridge's public API.
 #[allow(dead_code)]
+#[path = "../../../src/bytecode.rs"]
+mod bytecode;
+#[allow(dead_code)]
+#[path = "../../../src/client_state.rs"]
+mod client_state;
+#[allow(dead_code)]
 #[path = "../../../src/dispatch.rs"]
 mod dispatch;
 #[path = "../../../src/environment.rs"]
@@ -47,7 +53,7 @@ mod world;
 use environment::Environment;
 use error::{BridgeError, Result};
 use input::Key;
-use player::{EntitySnapshot, GameMode, Vec3};
+use player::{EntitySnapshot, GameMode, Rotation, Vec3};
 use session::Session;
 use world::EntityHandle;
 
@@ -121,25 +127,27 @@ fn exercise_detected_environment(
     let selection = internal.selection().expect("selection present");
     let client_id: mc_mappings::ClassId = "minecraft.client".parse().unwrap();
     let client_runtime = selection.class(&client_id).unwrap().runtime_name;
-    let loaded_client_name = internal
-        .with_loaded_class(client_runtime, |env, cls| {
-            let name = cls.get_name(env)?;
-            Ok(name.try_to_string(env)?)
+    let (loaded_client_name, loaded_extra_name) = internal
+        .with_members(|env, members| {
+            let client_cls = members.class_by_runtime_name(env, client_runtime)?;
+            let client_name = client_cls
+                .get_name(env)
+                .and_then(|n| n.try_to_string(env))
+                .map_err(|e| environment::map_local_jni_error(env, e))?;
+            let extra_cls = members.class_by_runtime_name(env, extra_game_class)?;
+            let extra_name = extra_cls
+                .get_name(env)
+                .and_then(|n| n.try_to_string(env))
+                .map_err(|e| environment::map_local_jni_error(env, e))?;
+            Ok((client_name, extra_name))
         })
-        .expect("load minecraft.client via game classloader");
+        .expect("load game classes via game classloader");
     assert_eq!(loaded_client_name, client_runtime.replace('/', "."));
-
-    let loaded_extra_name = internal
-        .with_loaded_class(extra_game_class, |env, cls| {
-            let name = cls.get_name(env)?;
-            Ok(name.try_to_string(env)?)
-        })
-        .expect("load extra game class via game classloader");
     assert_eq!(loaded_extra_name, extra_game_class.replace('/', "."));
 
     internal.disconnect().expect("internal disconnect");
     assert!(matches!(
-        internal.with_loaded_class(extra_game_class, |_, _| Ok(())),
+        internal.with_members(|_, _| Ok(())),
         Err(BridgeError::Disconnected)
     ));
 }
@@ -487,6 +495,41 @@ fn exercise_java_exception_conversion() {
         }
     );
 
+    // A bootstrap helper class left by another mc-bridge build is rejected, not reused.
+    let rejected = session
+        .with_members(|env, _| {
+            let name = c"java/lang/McBridgeTiming";
+            let bytes = include_bytes!("../../../src/McBridgeTiming.class");
+            let class = bytecode::bootstrap_class(env, name, bytes)?;
+            let field = environment::jstr(c"build");
+            let sig = environment::fsig("Ljava/lang/String;");
+            let current = env
+                .get_static_field(&class, field, sig.field_signature())
+                .and_then(|value| value.l())
+                .map_err(|error| environment::map_local_jni_error(env, error))?;
+            env.new_string("stale")
+                .and_then(|stale| {
+                    env.set_static_field(&class, field, sig.field_signature(), (&stale).into())
+                })
+                .map_err(|error| environment::map_local_jni_error(env, error))?;
+            let rejected = bytecode::bootstrap_class(env, name, bytes).err();
+            env.set_static_field(&class, field, sig.field_signature(), (&current).into())
+                .map_err(|error| environment::map_local_jni_error(env, error))?;
+            bytecode::bootstrap_class(env, name, bytes)?;
+            // A loaded class without the field, like a helper from a build before the check.
+            let no_field = bytecode::bootstrap_class(env, c"java/lang/Object", &[]).err();
+            assert!(
+                matches!(no_field, Some(BridgeError::UnsupportedEnvironment { .. })),
+                "class without build field must be rejected: {no_field:?}"
+            );
+            Ok(rejected)
+        })
+        .expect("helper build check");
+    assert!(
+        matches!(rejected, Some(BridgeError::UnsupportedEnvironment { .. })),
+        "stale helper class must be rejected: {rejected:?}"
+    );
+
     // All exceptions were handled locally inside jvm-link scopes, so disconnect succeeds cleanly.
     session
         .disconnect()
@@ -679,8 +722,33 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
         // Retry disconnect now that the in-flight operation exited; stale GameTask is disabled.
         session.disconnect().expect("retry disconnect");
         assert_eq!(session.state(), session::SessionState::Disconnected);
-        assert_eq!(dispatch::Dispatcher::active_callbacks(), 0);
         session.disconnect().expect("idempotent disconnect");
+
+        // 1b. A task the blocked Render thread never starts times out with GameThreadUnavailable
+        //     and does not run once the thread frees up.
+        let timed = Arc::new(unsafe { session::Bridge::connect() }.expect("connect timeout"));
+        let entered_t = Arc::new(Barrier::new(2));
+        let release_t = Arc::new(Barrier::new(2));
+        let (s_t, b_entered_t, b_release_t) = (timed.clone(), entered_t.clone(), release_t.clone());
+        let blocker = std::thread::spawn(move || {
+            s_t.run_on_game_thread(move || {
+                b_entered_t.wait();
+                b_release_t.wait();
+            })
+        });
+        entered_t.wait();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_cb = ran.clone();
+        assert_eq!(
+            timed.run_on_game_thread(move || ran_cb.store(true, std::sync::atomic::Ordering::SeqCst)),
+            Err(BridgeError::GameThreadUnavailable)
+        );
+        release_t.wait();
+        assert_eq!(blocker.join().expect("blocker panicked"), Ok(()));
+        // The single-threaded Render executor is FIFO, so the stale task has run by now.
+        assert_eq!(timed.run_on_game_thread(|| 1_i32), Ok(1));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        timed.disconnect().expect("disconnect after timeout");
 
         // 2. Normal disconnect drains a short in-flight task to completion.
         let session2 =
@@ -701,7 +769,6 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
             .expect("disconnect drains in-flight op");
         assert_eq!(draining.join().expect("draining worker panicked"), Ok(99));
         assert_eq!(session2.state(), session::SessionState::Disconnected);
-        assert_eq!(dispatch::Dispatcher::active_callbacks(), 0);
 
         // 3. Explicit reconnection via public API works cleanly and old session stays disconnected.
         let reconnected = unsafe { Bridge::connect() }.expect("public reconnect");
@@ -981,18 +1048,16 @@ fn exercise_member_resolution_121() {
             assert_eq!(m.call_move_entity_packet_y_rot(env, &move_pkt)?, 90.0_f32);
             env.delete_local_ref(move_pkt);
 
-            // 4. Version-scoped symbols on 1.21: 1.21-only resolves, 1.21.11-only is AbsentInVersion / None.
+            // 4. Version-scoped symbols on 1.21: 1.21-only resolves, 1.21.11-only is AbsentInVersion.
             assert!(m.is_symbol_in_version("minecraft.set_entity_motion_packet.get_xa"));
             assert!(!m.is_symbol_in_version("minecraft.position_move_rotation"));
             assert!(!m.is_symbol_in_version("minecraft.set_entity_motion_packet.get_movement"));
 
-            let get_xa = m
-                .try_method(
-                    env,
-                    "minecraft.set_entity_motion_packet.get_xa",
-                    ExpectedMethod::instance(&[], ReturnType::Primitive(Primitive::Double)),
-                )?
-                .expect("1.21-only symbol must resolve on 1.21");
+            let get_xa = m.method(
+                env,
+                "minecraft.set_entity_motion_packet.get_xa",
+                ExpectedMethod::instance(&[], ReturnType::Primitive(Primitive::Double)),
+            )?;
             let mot_cls = m.method_owner_class(env, &get_xa)?;
             let mot_pkt = new_default_instance(env, &mot_cls);
             env.delete_local_ref(mot_cls);
@@ -1010,20 +1075,19 @@ fn exercise_member_resolution_121() {
             assert_eq!(xa, 1.25);
             env.delete_local_ref(mot_pkt);
 
-            assert!(
-                m.try_class(env, "minecraft.position_move_rotation")?
-                    .is_none()
-            );
-            assert!(
-                m.try_method(
+            assert!(matches!(
+                m.class(env, "minecraft.position_move_rotation"),
+                Err(BridgeError::Mapping {
+                    source: mc_mappings::ResolveError::AbsentInVersion { .. },
+                    ..
+                })
+            ));
+            assert!(matches!(
+                m.method(
                     env,
                     "minecraft.set_entity_motion_packet.get_movement",
                     ExpectedMethod::instance(&[], ReturnType::Object),
-                )?
-                .is_none()
-            );
-            assert!(matches!(
-                m.class(env, "minecraft.position_move_rotation"),
+                ),
                 Err(BridgeError::Mapping {
                     source: mc_mappings::ResolveError::AbsentInVersion { .. },
                     ..
@@ -1193,18 +1257,14 @@ fn exercise_member_resolution_12111() {
             assert!(m.is_symbol_in_version("minecraft.position_move_rotation"));
             assert!(!m.is_symbol_in_version("minecraft.set_entity_motion_packet.get_xa"));
 
-            let pmr_cls = m
-                .try_class(env, "minecraft.position_move_rotation")?
-                .expect("1.21.11-only class must resolve on 1.21.11");
+            let pmr_cls = m.class(env, "minecraft.position_move_rotation")?;
             let pmr = new_default_instance(env, &pmr_cls);
             env.delete_local_ref(pmr_cls);
-            let y_rot = m
-                .try_method(
-                    env,
-                    "minecraft.position_move_rotation.y_rot",
-                    ExpectedMethod::instance(&[], ReturnType::Primitive(Primitive::Float)),
-                )?
-                .expect("1.21.11-only method must resolve on 1.21.11");
+            let y_rot = m.method(
+                env,
+                "minecraft.position_move_rotation.y_rot",
+                ExpectedMethod::instance(&[], ReturnType::Primitive(Primitive::Float)),
+            )?;
             let rot_val = unsafe {
                 env.call_method_unchecked(
                     &pmr,
@@ -1219,14 +1279,6 @@ fn exercise_member_resolution_12111() {
             assert_eq!(rot_val, 42.5_f32);
             env.delete_local_ref(pmr);
 
-            assert!(
-                m.try_method(
-                    env,
-                    "minecraft.set_entity_motion_packet.get_xa",
-                    ExpectedMethod::instance(&[], ReturnType::Primitive(Primitive::Double)),
-                )?
-                .is_none()
-            );
             assert!(matches!(
                 m.method(
                     env,
@@ -1409,23 +1461,9 @@ fn exercise_session_cache_on_active_loader(expected_id: i32) {
         (1, 0, 1)
     );
 
-    // Explicit invalidation clears cached globals & member IDs while keeping session connected.
-    session
-        .invalidate_member_cache()
-        .expect("invalidate member cache");
-    assert_eq!(
-        session.with_members(|_, m| Ok(m.stats())).unwrap(),
-        (0, 0, 0)
-    );
-    assert_eq!(read_entity_id_in_session(&session), expected_id);
-    assert_eq!(
-        session.with_members(|_, m| Ok(m.stats())).unwrap(),
-        (1, 0, 1)
-    );
-
     session.disconnect().expect("disconnect session");
     assert!(matches!(
-        session.invalidate_member_cache(),
+        session.with_members(|_, _| Ok(())),
         Err(BridgeError::Disconnected)
     ));
 
@@ -1454,138 +1492,5 @@ pub unsafe extern "system" fn Java_SessionHost_checkSessionCacheOnActiveLoader(
             .join()
             .expect("native thread session cache check panicked");
     });
-    passed.is_ok()
-}
-
-fn exercise_classloader_switch(
-    loader_a_global: &jni::refs::Global<jni::objects::JObject<'static>>,
-    loader_b_global: &jni::refs::Global<jni::objects::JObject<'static>>,
-) {
-    use jni::signature::{Primitive, ReturnType};
-    use members::ExpectedMethod;
-
-    let session =
-        unsafe { session::Bridge::connect() }.expect("connect classloader switch fixture");
-    session
-        .with_members(|env, m| {
-            let la = env.new_local_ref(loader_a_global).unwrap();
-            let lb = env.new_local_ref(loader_b_global).unwrap();
-
-            // Populate cache on loaderA -> Entity.getId() == 101.
-            let cls_a = m.class(env, "minecraft.entity")?;
-            let ent_a = new_default_instance(env, &cls_a);
-            let get_id_a = m.method(
-                env,
-                "minecraft.entity.get_id",
-                ExpectedMethod::instance(&[], ReturnType::Primitive(Primitive::Int)),
-            )?;
-            let id_a = unsafe {
-                env.call_method_unchecked(
-                    &ent_a,
-                    get_id_a.instance_id("minecraft.entity.get_id")?,
-                    ReturnType::Primitive(Primitive::Int),
-                    &[],
-                )
-            }
-            .unwrap()
-            .i()
-            .unwrap();
-            env.delete_local_ref(ent_a);
-            assert_eq!(id_a, 101);
-            assert_eq!(m.stats(), (1, 0, 1));
-
-            // Same classloader does not invalidate.
-            assert!(!m.ensure_class_loader_in_env(env, &la)?);
-            assert_eq!(m.stats(), (1, 0, 1));
-
-            // Null classloader fails cleanly without invalidating.
-            assert!(matches!(
-                m.ensure_class_loader_in_env(env, &jni::objects::JObject::null()),
-                Err(BridgeError::Jvm { .. })
-            ));
-            assert_eq!(m.stats(), (1, 0, 1));
-
-            // Switching to loaderB invalidates cache and rebinds to loaderB.
-            assert!(m.ensure_class_loader_in_env(env, &lb)?);
-            assert_eq!(m.stats(), (0, 0, 0));
-
-            let cls_b = m.class(env, "minecraft.entity")?;
-            assert!(
-                !env.is_same_object(&cls_a, &cls_b).unwrap(),
-                "new classloader must yield a distinct JClass"
-            );
-            let ent_b = new_default_instance(env, &cls_b);
-            let get_id_b = m.method(
-                env,
-                "minecraft.entity.get_id",
-                ExpectedMethod::instance(&[], ReturnType::Primitive(Primitive::Int)),
-            )?;
-            let id_b = unsafe {
-                env.call_method_unchecked(
-                    &ent_b,
-                    get_id_b.instance_id("minecraft.entity.get_id")?,
-                    ReturnType::Primitive(Primitive::Int),
-                    &[],
-                )
-            }
-            .unwrap()
-            .i()
-            .unwrap();
-            assert_eq!(id_b, 202);
-            assert_eq!(m.stats(), (1, 0, 1));
-
-            env.delete_local_ref(ent_b);
-            env.delete_local_ref(cls_b);
-            env.delete_local_ref(cls_a);
-            env.delete_local_ref(lb);
-            env.delete_local_ref(la);
-            Ok(())
-        })
-        .expect("classloader switch block");
-
-    session.disconnect().expect("disconnect switch session");
-}
-
-/// # Safety
-/// Called only by `SessionHost` on its live Java 21 JVM.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_SessionHost_checkClassLoaderSwitch(
-    raw_env: *mut jni::sys::JNIEnv,
-    _: jni::sys::jclass,
-    loader_a: jni::sys::jobject,
-    loader_b: jni::sys::jobject,
-) -> jni::sys::jboolean {
-    let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
-    let globals = match unowned
-        .with_env(|env| -> jni::errors::Result<_> {
-            let la = unsafe { jni::objects::JObject::from_raw(env, loader_a) };
-            let lb = unsafe { jni::objects::JObject::from_raw(env, loader_b) };
-            let ga = env.new_global_ref(&la)?;
-            let gb = env.new_global_ref(&lb)?;
-            // Do not delete caller-owned JNI argument local refs.
-            let _ = la.into_raw();
-            let _ = lb.into_raw();
-            Ok((ga, gb))
-        })
-        .into_outcome()
-    {
-        jni::Outcome::Ok(pair) => pair,
-        jni::Outcome::Err(e) => panic!("promote loader args to global failed: {e}"),
-        jni::Outcome::Panic(p) => std::panic::resume_unwind(p),
-    };
-
-    let (ga, gb) = globals;
-    let passed = std::panic::catch_unwind(|| {
-        exercise_classloader_switch(&ga, &gb);
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| exercise_classloader_switch(&ga, &gb))
-                .join()
-                .expect("native thread classloader switch panicked");
-        });
-    });
-    // Drop test-owned Globals on this already-attached Java thread.
-    drop(ga);
-    drop(gb);
     passed.is_ok()
 }

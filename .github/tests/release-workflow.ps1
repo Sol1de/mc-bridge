@@ -70,13 +70,13 @@ $releaseTest = @{}
 foreach ($buildProfile in @('debug', 'release')) {
     $releaseTest.CargoCalls = @()
     & "$PSScriptRoot/../scripts/validate.ps1" -BuildProfile $buildProfile
-    $expected = @('clippy', 'test', 'doc', 'package', 'clippy')
+    $expected = @('clippy', 'test', 'doc', 'package', 'clippy', 'test')
     if ($releaseTest.CargoCalls.Count -ne $expected.Count) { throw 'Validation commands missing' }
     for ($i = 0; $i -lt $expected.Count; $i++) {
         $call = $releaseTest.CargoCalls[$i]
         if ($call[0] -ne $expected[$i] -or $call -notcontains '--locked') { throw 'Validation command changed' }
         if (($call -contains '--release') -ne ($buildProfile -eq 'release' -and $expected[$i] -ne 'package')) { throw 'Incorrect validation profile' }
-        if (($call -contains 'tests/ingame-agent/Cargo.toml') -ne ($i -eq 4)) { throw 'In-game agent lint missing' }
+        if (($call -contains 'tests/ingame-agent/Cargo.toml') -ne ($i -ge 4)) { throw 'In-game agent check missing' }
     }
     Write-Host "PASS: validation $buildProfile"
 }

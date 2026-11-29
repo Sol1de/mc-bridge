@@ -1,27 +1,18 @@
 use crate::{
     BridgeError, Result, Session,
-    environment::{jstr, load_class, map_local_jni_error, msig},
+    bytecode::{HookBinding, HookKey, lock_registry},
+    environment::map_local_jni_error,
     mapped::Mapped,
     members::MemberCache,
     packets::{
-        PacketDecision, PacketEvent, PacketKind, SessionPackets, native_intercept,
-        release_unsubscribed_packets,
+        PacketDecision, PacketEvent, PacketKind, SessionPackets, release_unsubscribed_packets,
     },
-    session::{Backend, LifecycleControl, map_jvm_error},
+    session::{Backend, LifecycleControl},
 };
-use jvm_link::{
-    JvmtiCapabilities, JvmtiSession,
-    jni::{
-        Env, NativeMethod, errors,
-        objects::{JByteArray, JClass, JClassLoader, JObject},
-        refs::Global,
-        sys,
-    },
-};
+use jvm_link::jni::sys;
 use std::{
     any::Any,
     collections::{HashMap, VecDeque},
-    ffi::CStr,
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -31,18 +22,11 @@ use std::{
     thread::{self, ThreadId},
 };
 
-const HOOKS_STATE: &CStr = c"java/lang/McBridgeHooks";
-const TRANSFORM: &CStr = c"jdk/internal/org/objectweb/asm/commons/BridgeTransform";
-const TRANSFORM_ADVICE: &CStr =
-    c"jdk/internal/org/objectweb/asm/commons/BridgeTransform$HookAdvice";
-const TRANSFORM_SPEC: &CStr = c"jdk/internal/org/objectweb/asm/commons/BridgeTransform$Spec";
 const MAX_SUBSCRIPTION_ERRORS: usize = 16;
-const DISABLE_TIMEOUT_MS: i64 = 5000;
 
 type ActiveSubsMap = HashMap<(i64, u16), Vec<Arc<SubEntry>>>;
 
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
-static REGISTRY: LazyLock<Mutex<ClassRegistry>> = LazyLock::new(Mutex::default);
 static ACTIVE_SUBS: LazyLock<Mutex<ActiveSubsMap>> = LazyLock::new(Mutex::default);
 
 /// Tick notification emitted at the normal end of `Minecraft.tick()`.
@@ -74,6 +58,16 @@ impl Subscription {
         if self.entry.is_restored() {
             return Ok(());
         }
+        let _op_guard = if self.entry.is_running_on_current_thread() {
+            None
+        } else {
+            match self.entry.lifecycle.admit() {
+                Ok(guard) => Some(guard),
+                // Session::disconnect already owns teardown and bytecode restoration.
+                Err(BridgeError::Disconnected) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        };
         if let Some(packets) = self.entry.packets.as_ref().and_then(Weak::upgrade) {
             release_unsubscribed_packets(&packets, &self.entry.packet_kinds)?;
         }
@@ -87,6 +81,10 @@ impl Subscription {
         };
         backend.with_env(|env| Ok(registry.remove_subscription(&backend, env, &self.entry)))??;
         self.entry.mark_restored();
+        drop(registry);
+        if let Some(hooks) = self.entry.hooks.upgrade() {
+            hooks.remove_restored(&self.entry);
+        }
         Ok(())
     }
 
@@ -123,7 +121,7 @@ impl ObserveKind {
         }
     }
 
-    fn transform_kind(self) -> u8 {
+    pub(crate) fn transform_kind(self) -> u8 {
         match self {
             Self::PreTick => 2,
             Self::Tick => 3,
@@ -193,7 +191,7 @@ pub(crate) enum HookTarget {
 }
 
 impl HookTarget {
-    fn symbol(self) -> &'static str {
+    pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::Observe(k) => k.symbol(),
             Self::Intercept(k) => k.symbol(),
@@ -201,7 +199,7 @@ impl HookTarget {
         }
     }
 
-    fn hook_key(self) -> HookKey {
+    pub(crate) fn hook_key(self) -> HookKey {
         match self {
             Self::Observe(k) => HookKey::Observe(k),
             Self::Intercept(k) => HookKey::Intercept(k),
@@ -209,7 +207,7 @@ impl HookTarget {
         }
     }
 
-    fn extra1(self) -> String {
+    pub(crate) fn extra1(self) -> String {
         match self {
             Self::Observe(k) => (k as u8).to_string(),
             Self::Intercept(k) => (k as u8).to_string(),
@@ -226,15 +224,6 @@ impl HookTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum HookKey {
-    TimingTick,
-    TimingFov,
-    Observe(ObserveKind),
-    Intercept(InterceptKind),
-    FrameTickGuard,
-}
-
 pub(crate) enum Callback {
     PreTick(Box<dyn FnMut() + Send>),
     Tick {
@@ -247,6 +236,7 @@ pub(crate) enum Callback {
 
 struct SubState {
     in_flight: usize,
+    in_callback: bool,
     running_thread: Option<ThreadId>,
     restored: bool,
 }
@@ -259,6 +249,7 @@ pub(crate) struct SubEntry {
     pub(crate) backend: Weak<Backend>,
     pub(crate) members: Weak<MemberCache>,
     pub(crate) packets: Option<Weak<SessionPackets>>,
+    hooks: Weak<SessionHooks>,
     callback: Mutex<Callback>,
     errors: Mutex<VecDeque<BridgeError>>,
     state: Mutex<SubState>,
@@ -276,26 +267,28 @@ impl fmt::Debug for SubEntry {
 
 impl SubEntry {
     fn new(
-        targets: Vec<(i64, HookTarget)>,
         packet_kinds: Vec<PacketKind>,
         lifecycle: Arc<LifecycleControl>,
         backend: &Arc<Backend>,
         members: &Arc<MemberCache>,
         packets: Option<Weak<SessionPackets>>,
+        hooks: &Arc<SessionHooks>,
         callback: Callback,
     ) -> Arc<Self> {
         Arc::new(Self {
             active: AtomicBool::new(true),
-            targets: Mutex::new(targets),
+            targets: Mutex::new(Vec::new()),
             packet_kinds,
             lifecycle,
             backend: Arc::downgrade(backend),
             members: Arc::downgrade(members),
             packets,
+            hooks: Arc::downgrade(hooks),
             callback: Mutex::new(callback),
             errors: Mutex::new(VecDeque::new()),
             state: Mutex::new(SubState {
                 in_flight: 0,
+                in_callback: false,
                 running_thread: None,
                 restored: false,
             }),
@@ -338,6 +331,11 @@ impl SubEntry {
             .restored = true;
     }
 
+    fn is_running_on_current_thread(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight > 0 && state.running_thread == Some(thread::current().id())
+    }
+
     fn wait_until_idle(&self) {
         let current = thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,13 +345,25 @@ impl SubEntry {
     }
 
     pub(crate) fn enter_callback(&self) -> Option<SubCallbackGuard<'_>> {
+        let current = thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_active() {
             return None;
         }
+        if state.in_callback && state.running_thread == Some(current) {
+            drop(state);
+            self.push_error(BridgeError::Jvm {
+                message: "re-entrant subscription callback skipped".to_owned(),
+            });
+            return None;
+        }
         state.in_flight += 1;
-        state.running_thread = Some(thread::current().id());
-        Some(SubCallbackGuard(self))
+        state.in_callback = true;
+        state.running_thread = Some(current);
+        Some(SubCallbackGuard {
+            entry: self,
+            callback_active: true,
+        })
     }
 
     pub(crate) fn push_error(&self, error: BridgeError) {
@@ -423,15 +433,35 @@ impl SubEntry {
     }
 }
 
-pub(crate) struct SubCallbackGuard<'a>(&'a SubEntry);
+pub(crate) struct SubCallbackGuard<'a> {
+    entry: &'a SubEntry,
+    callback_active: bool,
+}
+
+impl SubCallbackGuard<'_> {
+    /// Marks the user callback done while keeping `in_flight` held until post-callback work ends.
+    pub(crate) fn finish_callback(&mut self) {
+        if self.callback_active {
+            self.callback_active = false;
+            self.entry
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_callback = false;
+        }
+    }
+}
 
 impl Drop for SubCallbackGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.callback_active {
+            state.in_callback = false;
+        }
         state.in_flight -= 1;
         if state.in_flight == 0 {
             state.running_thread = None;
-            self.0.idle.notify_all();
+            self.entry.idle.notify_all();
         }
     }
 }
@@ -457,6 +487,11 @@ impl SessionHooks {
             .any(|sub| sub.is_active() && sub.packet_kinds.contains(&kind))
     }
 
+    fn remove_restored(&self, target: &Arc<SubEntry>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.subs.retain(|s| !Arc::ptr_eq(s, target));
+    }
+
     pub(crate) fn release(&self, backend: &Backend) -> Result<()> {
         let (subs, had_native) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -474,26 +509,24 @@ impl SessionHooks {
             sub.wait_until_idle();
         }
 
-        let mut remaining = Vec::new();
         let mut first_error = None;
 
         {
             let mut registry = lock_registry();
             let env_res = backend.with_env(|env| {
-                for sub in subs {
+                for sub in &subs {
                     if sub.is_restored() {
                         continue;
                     }
-                    if let Err(err) = registry.remove_subscription(backend, env, &sub) {
+                    if let Err(err) = registry.remove_subscription(backend, env, sub) {
                         if first_error.is_none() {
                             first_error = Some(err);
                         }
-                        remaining.push(sub);
                     } else {
                         sub.mark_restored();
                     }
                 }
-                if remaining.is_empty() && had_native {
+                if subs.iter().all(|sub| sub.is_restored()) && had_native {
                     return Ok(registry.release_native_user(env));
                 }
                 Ok(Ok(()))
@@ -510,7 +543,9 @@ impl SessionHooks {
 
         if let Some(err) = first_error {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.subs.extend(remaining);
+            state
+                .subs
+                .extend(subs.into_iter().filter(|sub| !sub.is_restored()));
             return Err(err);
         }
 
@@ -520,455 +555,6 @@ impl SessionHooks {
             .native_acquired = false;
         Ok(())
     }
-}
-
-struct HookBinding {
-    key: HookKey,
-    method_name: String,
-    method_desc: String,
-    extra1: String,
-    extra2: String,
-    generation: i64,
-    timing_owners: usize,
-    subs: Vec<Arc<SubEntry>>,
-}
-
-impl HookBinding {
-    fn is_active(&self) -> bool {
-        self.timing_owners > 0 || self.subs.iter().any(|s| s.is_active())
-    }
-
-    fn spec_string(&self) -> String {
-        let kind_code = match self.key {
-            HookKey::TimingTick => 0,
-            HookKey::TimingFov => 1,
-            HookKey::Observe(k) => k.transform_kind(),
-            HookKey::Intercept(_) => 5,
-            HookKey::FrameTickGuard => 6,
-        };
-        format!(
-            "{kind_code}\n{}\n{}\n{}\n{}\n{}",
-            self.method_name, self.method_desc, self.generation, self.extra1, self.extra2
-        )
-    }
-}
-
-struct ClassEntry {
-    class: Global<JClass<'static>>,
-    runtime_name: String,
-    original: Vec<u8>,
-    bindings: Vec<HookBinding>,
-}
-
-#[derive(Default)]
-struct ClassRegistry {
-    native_users: usize,
-    classes: Vec<ClassEntry>,
-}
-
-impl ClassRegistry {
-    fn find_class_index(&self, env: &mut Env<'_>, owner: &JClass<'_>) -> Result<Option<usize>> {
-        for (idx, entry) in self.classes.iter().enumerate() {
-            if env
-                .is_same_object(&entry.class, owner)
-                .map_err(|e| map_local_jni_error(env, e))?
-            {
-                return Ok(Some(idx));
-            }
-        }
-        Ok(None)
-    }
-
-    fn acquire_native_user(&mut self, env: &mut Env<'_>) -> Result<()> {
-        if self.native_users == 0 {
-            let hooks_cls =
-                bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
-            let observe = unsafe {
-                NativeMethod::from_raw_parts(
-                    jstr(c"nativeObserve"),
-                    jstr(c"(JIF)V"),
-                    native_observe as *mut _,
-                )
-            };
-            let intercept = unsafe {
-                NativeMethod::from_raw_parts(
-                    jstr(c"nativeIntercept"),
-                    jstr(c"(JILjava/lang/Object;Ljava/lang/Object;)I"),
-                    native_intercept as *mut _,
-                )
-            };
-            unsafe { env.register_native_methods(&hooks_cls, &[observe, intercept]) }
-                .map_err(|e| map_local_jni_error(env, e))?;
-            if let Err(err) = env
-                .call_static_method(
-                    &hooks_cls,
-                    jstr(c"enable"),
-                    msig("()V").method_signature(),
-                    &[],
-                )
-                .map_err(|e| map_local_jni_error(env, e))
-            {
-                let _ = env.unregister_native_methods(&hooks_cls);
-                env.delete_local_ref(hooks_cls);
-                return Err(err);
-            }
-            env.delete_local_ref(hooks_cls);
-        }
-        self.native_users += 1;
-        Ok(())
-    }
-
-    fn release_native_user(&mut self, env: &mut Env<'_>) -> Result<()> {
-        if self.native_users == 0 {
-            return Ok(());
-        }
-        if self.native_users == 1 {
-            let hooks_cls =
-                bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
-            let idle = env
-                .call_static_method(
-                    &hooks_cls,
-                    jstr(c"disableAndWait"),
-                    msig("(J)Z").method_signature(),
-                    &[DISABLE_TIMEOUT_MS.into()],
-                )
-                .and_then(|v| v.z())
-                .map_err(|e| map_local_jni_error(env, e))?;
-            if !idle {
-                env.delete_local_ref(hooks_cls);
-                return Err(BridgeError::Jvm {
-                    message: "timed out waiting for native hook callbacks to exit".into(),
-                });
-            }
-            let unreg = env
-                .unregister_native_methods(&hooks_cls)
-                .map_err(|e| map_local_jni_error(env, e));
-            env.delete_local_ref(hooks_cls);
-            unreg?;
-        }
-        self.native_users -= 1;
-        Ok(())
-    }
-
-    fn apply_class(
-        &mut self,
-        backend: &Backend,
-        env: &mut Env<'_>,
-        idx: usize,
-        owner: &JClass<'_>,
-    ) -> Result<bool> {
-        let specs: Vec<String> = self.classes[idx]
-            .bindings
-            .iter()
-            .filter(|b| b.is_active())
-            .map(HookBinding::spec_string)
-            .collect();
-
-        if specs.is_empty() {
-            let mut jvmti = open_jvmti(backend)?;
-            let res = jvmti.retransform_classes(&[owner]).map_err(map_jvm_error);
-            let close_res = jvmti.close().map_err(map_jvm_error);
-            res?;
-            close_res?;
-            let removed = self.classes.swap_remove(idx);
-            drop(removed.class);
-            return Ok(true);
-        }
-
-        let mut jvmti = open_jvmti(backend)?;
-        let res = (|| {
-            let replacement = rewrite_bytes(env, &self.classes[idx].original, &specs)?;
-            replace(
-                &mut jvmti,
-                owner,
-                &self.classes[idx].runtime_name,
-                &self.classes[idx].original,
-                replacement,
-            )
-        })();
-        let close_res = jvmti.close().map_err(map_jvm_error);
-        res?;
-        close_res?;
-        Ok(false)
-    }
-
-    fn ensure_class_entry(
-        &mut self,
-        backend: &Backend,
-        env: &mut Env<'_>,
-        owner: &JClass<'_>,
-        runtime_name: &str,
-    ) -> Result<(usize, bool)> {
-        if let Some(idx) = self.find_class_index(env, owner)? {
-            return Ok((idx, false));
-        }
-        let mut jvmti = open_jvmti(backend)?;
-        let original = capture(&mut jvmti, owner, runtime_name);
-        let close_res = jvmti.close().map_err(map_jvm_error);
-        let original = original?;
-        close_res?;
-        let global = env
-            .new_global_ref(owner)
-            .map_err(|e| map_local_jni_error(env, e))?;
-        self.classes.push(ClassEntry {
-            class: global,
-            runtime_name: runtime_name.to_owned(),
-            original,
-            bindings: Vec::new(),
-        });
-        Ok((self.classes.len() - 1, true))
-    }
-
-    fn remove_subscription(
-        &mut self,
-        backend: &Backend,
-        env: &mut Env<'_>,
-        target: &Arc<SubEntry>,
-    ) -> Result<()> {
-        loop {
-            let mut found = None;
-            for (c_idx, entry) in self.classes.iter().enumerate() {
-                for (b_idx, binding) in entry.bindings.iter().enumerate() {
-                    if binding.subs.iter().any(|s| Arc::ptr_eq(s, target)) {
-                        found = Some((c_idx, b_idx));
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            let Some((c_idx, b_idx)) = found else {
-                return Ok(());
-            };
-            let other_active = self.classes[c_idx].bindings[b_idx]
-                .subs
-                .iter()
-                .any(|s| !Arc::ptr_eq(s, target) && s.is_active());
-            if other_active {
-                self.classes[c_idx].bindings[b_idx]
-                    .subs
-                    .retain(|s| !Arc::ptr_eq(s, target));
-                continue;
-            }
-            // Check if any OTHER binding on this same class also lost its last active sub for `target`.
-            let owner = env
-                .new_local_ref(&self.classes[c_idx].class)
-                .map_err(|e| map_local_jni_error(env, e))?;
-            let res = self.apply_class(backend, env, c_idx, &owner);
-            env.delete_local_ref(owner);
-            if !res? {
-                for binding in &mut self.classes[c_idx].bindings {
-                    binding.subs.retain(|s| !Arc::ptr_eq(s, target));
-                }
-                self.classes[c_idx].bindings.retain(HookBinding::is_active);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn acquire_timing_binding(
-    backend: &Backend,
-    env: &mut Env<'_>,
-    owner: &JClass<'_>,
-    runtime_name: &str,
-    key: HookKey,
-    method_name: &str,
-    method_desc: &str,
-    extra1: &str,
-    extra2: &str,
-) -> Result<()> {
-    let mut registry = lock_registry();
-    let (c_idx, created) = registry.ensure_class_entry(backend, env, owner, runtime_name)?;
-    if let Some(binding) = registry.classes[c_idx]
-        .bindings
-        .iter_mut()
-        .find(|b| b.key == key)
-    {
-        let had_active = binding.is_active();
-        binding.timing_owners += 1;
-        if had_active {
-            return Ok(());
-        }
-    } else {
-        registry.classes[c_idx].bindings.push(HookBinding {
-            key,
-            method_name: method_name.to_owned(),
-            method_desc: method_desc.to_owned(),
-            extra1: extra1.to_owned(),
-            extra2: extra2.to_owned(),
-            generation: 0,
-            timing_owners: 1,
-            subs: Vec::new(),
-        });
-    }
-
-    if let Err(err) = registry.apply_class(backend, env, c_idx, owner) {
-        if created {
-            let removed = registry.classes.swap_remove(c_idx);
-            drop(removed.class);
-        } else if let Some(b) = registry.classes[c_idx]
-            .bindings
-            .iter_mut()
-            .find(|b| b.key == key)
-        {
-            b.timing_owners = b.timing_owners.saturating_sub(1);
-            if !b.is_active() {
-                registry.classes[c_idx]
-                    .bindings
-                    .retain(HookBinding::is_active);
-            }
-        }
-        return Err(err);
-    }
-    Ok(())
-}
-
-pub(crate) fn release_timing_binding(
-    backend: &Backend,
-    env: &mut Env<'_>,
-    owner: &JClass<'_>,
-    key: HookKey,
-) -> Result<()> {
-    let mut registry = lock_registry();
-    let Some(c_idx) = registry.find_class_index(env, owner)? else {
-        return Ok(());
-    };
-    let Some(b_idx) = registry.classes[c_idx]
-        .bindings
-        .iter()
-        .position(|b| b.key == key)
-    else {
-        return Ok(());
-    };
-    if registry.classes[c_idx].bindings[b_idx].timing_owners == 0 {
-        return Ok(());
-    }
-    registry.classes[c_idx].bindings[b_idx].timing_owners -= 1;
-    if registry.classes[c_idx].bindings[b_idx].is_active() {
-        return Ok(());
-    }
-    match registry.apply_class(backend, env, c_idx, owner) {
-        Ok(false) => {
-            registry.classes[c_idx]
-                .bindings
-                .retain(HookBinding::is_active);
-            Ok(())
-        }
-        Ok(true) => Ok(()),
-        Err(err) => {
-            if c_idx < registry.classes.len() && b_idx < registry.classes[c_idx].bindings.len() {
-                registry.classes[c_idx].bindings[b_idx].timing_owners += 1;
-            }
-            Err(err)
-        }
-    }
-}
-
-#[allow(dead_code)] // Used by HookHost artifact/matrix verification.
-pub(crate) fn verify_hooks_install_restore(
-    backend: &Backend,
-    env: &mut Env<'_>,
-    members: &MemberCache,
-) -> Result<()> {
-    let mut targets = vec![
-        HookTarget::Observe(ObserveKind::PreTick),
-        HookTarget::Observe(ObserveKind::Tick),
-        HookTarget::Observe(ObserveKind::Frame),
-        HookTarget::FrameTickGuard,
-        HookTarget::Intercept(InterceptKind::EntityMotion),
-        HookTarget::Intercept(InterceptKind::TeleportEntity),
-        HookTarget::Intercept(InterceptKind::MoveEntity),
-        HookTarget::Intercept(InterceptKind::MovePlayerSend),
-    ];
-    if members.is_symbol_in_version(InterceptKind::EntityPositionSync.symbol()) {
-        targets.push(HookTarget::Intercept(InterceptKind::EntityPositionSync));
-    }
-    let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
-    let mut registry = lock_registry();
-    registry.acquire_native_user(env)?;
-    let mut installed = Vec::new();
-    let res = (|| -> Result<()> {
-        for target in targets {
-            let symbol = target.symbol();
-            let method = members
-                .selection()
-                .method(&symbol.parse().expect("catalog method"))
-                .map_err(|source| BridgeError::Mapping {
-                    symbol: symbol.into(),
-                    source,
-                })?;
-            let owner = members.class_by_runtime_name(env, method.owner)?;
-            let (c_idx, created) =
-                registry.ensure_class_entry(backend, env, &owner, method.owner)?;
-            let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-            let sub = Arc::new(SubEntry {
-                active: AtomicBool::new(true),
-                targets: Mutex::new(vec![(generation, target)]),
-                packet_kinds: Vec::new(),
-                lifecycle: lifecycle.clone(),
-                backend: Weak::new(),
-                members: Weak::new(),
-                packets: None,
-                callback: Mutex::new(Callback::PreTick(Box::new(|| {}))),
-                errors: Mutex::new(VecDeque::new()),
-                state: Mutex::new(SubState {
-                    in_flight: 0,
-                    running_thread: None,
-                    restored: false,
-                }),
-                idle: Condvar::new(),
-            });
-            registry.classes[c_idx].bindings.push(HookBinding {
-                key: target.hook_key(),
-                method_name: method.runtime_name.to_owned(),
-                method_desc: method.descriptor.clone(),
-                extra1: target.extra1(),
-                extra2: String::new(),
-                generation,
-                timing_owners: 0,
-                subs: vec![sub.clone()],
-            });
-            let apply_res = registry.apply_class(backend, env, c_idx, &owner);
-            env.delete_local_ref(owner);
-            if let Err(err) = apply_res {
-                if created && c_idx < registry.classes.len() {
-                    let removed = registry.classes.swap_remove(c_idx);
-                    drop(removed.class);
-                } else if c_idx < registry.classes.len() {
-                    for b in &mut registry.classes[c_idx].bindings {
-                        b.subs.retain(|s| !Arc::ptr_eq(s, &sub));
-                    }
-                    registry.classes[c_idx]
-                        .bindings
-                        .retain(HookBinding::is_active);
-                }
-                return Err(err);
-            }
-            installed.push(sub);
-        }
-        Ok(())
-    })();
-    let mut cleanup_err = None;
-    for sub in installed {
-        sub.deactivate();
-        if let Err(err) = registry.remove_subscription(backend, env, &sub)
-            && cleanup_err.is_none()
-        {
-            cleanup_err = Some(err);
-        }
-    }
-    if let Err(err) = registry.release_native_user(env)
-        && cleanup_err.is_none()
-    {
-        cleanup_err = Some(err);
-    }
-    res?;
-    if let Some(err) = cleanup_err {
-        return Err(err);
-    }
-    Ok(())
 }
 
 impl Session {
@@ -1033,7 +619,6 @@ impl Session {
         packets: Option<Weak<SessionPackets>>,
         callback: Callback,
     ) -> Result<Subscription> {
-        let _admit = self.admit()?;
         let Some(members_arc) = self.members_arc() else {
             return Err(BridgeError::Disconnected);
         };
@@ -1077,36 +662,26 @@ impl Session {
             }
 
             let entry = SubEntry::new(
-                Vec::new(),
                 packet_kinds,
                 lifecycle.clone(),
                 &backend,
                 &members_arc,
                 packets,
+                &session_hooks,
                 callback,
             );
 
             let mut target_gens = Vec::with_capacity(resolved_methods.len());
             let mut dirty_classes: Vec<usize> = Vec::new();
             let mut applied_classes: Vec<usize> = Vec::new();
-            let mut created_classes: Vec<Global<JClass<'static>>> = Vec::new();
+            let initial_classes = registry.classes.len();
 
             let install_res = (|| -> Result<()> {
                 for &(target, ref method) in &resolved_methods {
                     let owner = members.class_by_runtime_name(env, method.owner)?;
                     let ensured = registry.ensure_class_entry(&backend, env, &owner, method.owner);
                     env.delete_local_ref(owner);
-                    let (c_idx, created) = ensured?;
-                    if created {
-                        let local = env
-                            .new_local_ref(&registry.classes[c_idx].class)
-                            .map_err(|e| map_local_jni_error(env, e))?;
-                        let g = env
-                            .new_global_ref(&local)
-                            .map_err(|e| map_local_jni_error(env, e))?;
-                        env.delete_local_ref(local);
-                        created_classes.push(g);
-                    }
+                    let (c_idx, _) = ensured?;
                     let key = target.hook_key();
                     let existing_gen = registry.classes[c_idx]
                         .bindings
@@ -1159,28 +734,24 @@ impl Session {
 
             if let Err(err) = install_res {
                 entry.deactivate();
-                // Drop newly-created classes that were never retransformed so cleanup doesn't retry them.
-                for cls in created_classes {
-                    let mut was_applied = false;
-                    for &c_idx in &applied_classes {
-                        if env
-                            .is_same_object(&registry.classes[c_idx].class, &cls)
-                            .unwrap_or(false)
-                        {
-                            was_applied = true;
-                            break;
-                        }
+                // Drop newly-created classes and detach bindings from un-applied existing classes
+                // so remove_subscription only retransforms classes that were actually patched.
+                let mut c_idx = 0;
+                registry.classes.retain_mut(|class| {
+                    let (applied, created) =
+                        (applied_classes.contains(&c_idx), c_idx >= initial_classes);
+                    c_idx += 1;
+                    if applied || created {
+                        return applied;
                     }
-                    if !was_applied
-                        && let Some(pos) = registry
-                            .classes
-                            .iter()
-                            .position(|c| env.is_same_object(&c.class, &cls).unwrap_or(false))
-                    {
-                        let removed = registry.classes.swap_remove(pos);
-                        drop(removed.class);
+                    for binding in &mut class.bindings {
+                        binding.subs.retain(|s| !Arc::ptr_eq(s, &entry));
                     }
-                }
+                    class
+                        .bindings
+                        .retain(|b| b.timing_owners > 0 || !b.subs.is_empty());
+                    true
+                });
                 let _ = registry.remove_subscription(&backend, env, &entry);
                 return Err(err);
             }
@@ -1243,7 +814,7 @@ fn remove_active_sub(entry: &SubEntry) {
     }
 }
 
-extern "system" fn native_observe(
+pub(crate) extern "system" fn native_observe(
     _: *mut sys::JNIEnv,
     _: sys::jclass,
     generation: sys::jlong,
@@ -1258,6 +829,8 @@ extern "system" fn native_observe(
         if subs.is_empty() {
             return;
         }
+        // Game state is shared by every subscriber, so a successful check is reused.
+        let mut checked: Option<bool> = None;
         for sub in subs {
             if !sub.is_active() {
                 continue;
@@ -1269,35 +842,10 @@ extern "system" fn native_observe(
             let Ok(_op_guard) = sub.lifecycle.admit() else {
                 continue;
             };
-            let should_run = backend.with_env(|env| {
-                Ok((|| {
-                    let mut game = Mapped {
-                        env,
-                        members: &members,
-                    };
-                    let client = game.client()?;
-                    if !game.on_game_thread(&client)? {
-                        return Ok(false);
-                    }
-                    if kind != ObserveKind::Tick {
-                        let level = game.field_object(&client, "minecraft.client.level")?;
-                        let player = game.field_object(&client, "minecraft.client.player")?;
-                        if level.is_null() || player.is_null() {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })())
-            });
-            let deliver = match should_run {
-                Ok(Ok(true)) => true,
-                Ok(Ok(false)) => false,
-                Ok(Err(err)) | Err(err) => {
-                    sub.push_error(err);
-                    false
-                }
-            };
-            if !deliver {
+            if checked.is_none() {
+                checked = should_deliver(&sub, &backend, &members, kind);
+            }
+            if checked != Some(true) {
                 continue;
             }
             let Some(_cb_guard) = sub.enter_callback() else {
@@ -1308,154 +856,37 @@ extern "system" fn native_observe(
     }));
 }
 
-fn rewrite_bytes(env: &mut Env<'_>, original: &[u8], specs: &[String]) -> Result<Vec<u8>> {
-    let transform = bootstrap_class(env, TRANSFORM, include_bytes!("BridgeTransform.class"))?;
-    let advice = bootstrap_class(
-        env,
-        TRANSFORM_ADVICE,
-        include_bytes!("BridgeTransform$HookAdvice.class"),
-    )?;
-    let spec_cls = bootstrap_class(
-        env,
-        TRANSFORM_SPEC,
-        include_bytes!("BridgeTransform$Spec.class"),
-    )?;
-    let result = (|| {
-        let bytes = env.byte_array_from_slice(original)?;
-        let spec_array = env.new_object_array(
-            i32::try_from(specs.len()).map_err(|_| errors::Error::WrongJValueType("", ""))?,
-            jstr(c"java/lang/String"),
-            JObject::null(),
-        )?;
-        for (i, spec) in specs.iter().enumerate() {
-            let s = env.new_string(spec)?;
-            spec_array.set_element(env, i, &s)?;
-            env.delete_local_ref(s);
-        }
-        let output = env
-            .call_static_method(
-                &transform,
-                jstr(c"rewrite"),
-                msig("([B[Ljava/lang/String;)[B").method_signature(),
-                &[(&bytes).into(), (&spec_array).into()],
-            )?
-            .l()?;
-        let output = env.cast_local::<JByteArray>(output)?;
-        env.convert_byte_array(&output)
-    })()
-    .map_err(|e| map_local_jni_error(env, e));
-    env.delete_local_ref(spec_cls);
-    env.delete_local_ref(advice);
-    env.delete_local_ref(transform);
-    result
-}
-
-pub(crate) fn bootstrap_class<'local>(
-    env: &mut Env<'local>,
-    name: &'static CStr,
-    bytes: &[u8],
-) -> Result<JClass<'local>> {
-    let class = match load_class(
-        env,
-        &JObject::null(),
-        name.to_str().expect("ASCII class name"),
-    ) {
-        Ok(class) => return Ok(class),
-        Err(jvm_link::Error::Operation(error)) => map_local_jni_error(env, error),
-        Err(error) => map_jvm_error(error),
-    };
-    match class {
-        BridgeError::Java { ref class, .. } if class == "java.lang.ClassNotFoundException" => {}
-        error => return Err(error),
-    }
-    env.define_class(Some(jstr(name)), JClassLoader::null(), bytes)
-        .map_err(|error| map_local_jni_error(env, error))
-}
-
-fn open_jvmti(backend: &Backend) -> Result<JvmtiSession<'_>> {
-    let mut session = backend.jvmti_session()?;
-    let mut caps = JvmtiCapabilities::default();
-    caps.set_can_retransform_classes(true);
-    session.open(&caps).map_err(map_jvm_error)?;
-    Ok(session)
-}
-
-// Only the initiating thread explicitly retransforms this one class. Initial loads and
-// retransforms initiated on other threads must never receive this class's replacement.
-fn capture(session: &mut JvmtiSession<'_>, class: &JClass<'_>, name: &str) -> Result<Vec<u8>> {
-    let name = name.as_bytes().to_owned();
-    let caller = thread::current().id();
-    let original = Arc::new(Mutex::new(None));
-    let captured = original.clone();
-    session
-        .enable_class_file_load_hook(move |event| {
-            if event.redefining
-                && caller == thread::current().id()
-                && event.name.is_none_or(|value| value.to_bytes() == name)
-            {
-                let bytes = event.bytes.to_vec();
-                *captured.lock().unwrap() = Some(bytes.clone());
-                // A byte-identical replacement makes HotSpot cache the retransformation
-                // baseline instead of recreating a different constant pool on each pass.
-                return Some(bytes);
+/// Returns `None` after reporting a failed check to `sub`, so the next subscriber retries it.
+fn should_deliver(
+    sub: &SubEntry,
+    backend: &Backend,
+    members: &MemberCache,
+    kind: ObserveKind,
+) -> Option<bool> {
+    let should_run = backend.with_env(|env| {
+        Ok((|| {
+            let mut game = Mapped { env, members };
+            let client = game.client()?;
+            if !game.on_game_thread(&client)? {
+                return Ok(false);
             }
+            if kind != ObserveKind::Tick {
+                let level = game.field_object(&client, "minecraft.client.level")?;
+                let player = game.field_object(&client, "minecraft.client.player")?;
+                if level.is_null() || player.is_null() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })())
+    });
+    match should_run {
+        Ok(Ok(deliver)) => Some(deliver),
+        Ok(Err(err)) | Err(err) => {
+            sub.push_error(err);
             None
-        })
-        .map_err(map_jvm_error)?;
-    let result = session.retransform_classes(&[class]).map_err(map_jvm_error);
-    session
-        .disable_class_file_load_hook()
-        .map_err(map_jvm_error)?;
-    result?;
-    original
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| BridgeError::Jvm {
-            message: "JVMTI did not supply the hook class".into(),
-        })
-}
-
-fn replace(
-    session: &mut JvmtiSession<'_>,
-    class: &JClass<'_>,
-    name: &str,
-    original: &[u8],
-    replacement: Vec<u8>,
-) -> Result<()> {
-    let name = name.as_bytes().to_owned();
-    let original = original.to_vec();
-    let caller = thread::current().id();
-    let replacement = Arc::new(Mutex::new(Some(replacement)));
-    let pending = replacement.clone();
-    session
-        .enable_class_file_load_hook(move |event| {
-            if !event.redefining
-                || caller != thread::current().id()
-                || event.name.is_some_and(|value| value.to_bytes() != name)
-                || event.bytes != original
-            {
-                return None;
-            }
-            pending.lock().unwrap().take()
-        })
-        .map_err(map_jvm_error)?;
-    let retransform_res = session.retransform_classes(&[class]).map_err(map_jvm_error);
-    let disable_res = session
-        .disable_class_file_load_hook()
-        .map_err(map_jvm_error);
-    retransform_res?;
-    disable_res?;
-    if replacement.lock().unwrap().is_some() {
-        return Err(BridgeError::Jvm {
-            message: "JVMTI hook class changed during installation".into(),
-        });
+        }
     }
-    Ok(())
-}
-
-fn lock_registry() -> std::sync::MutexGuard<'static, ClassRegistry> {
-    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn panic_message(payload: Box<dyn Any + Send>) -> String {
@@ -1472,6 +903,39 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
 mod tests {
     use super::*;
 
+    fn fake_backend() -> Arc<Backend> {
+        Arc::new(Backend::Fake(
+            crate::session::tests::FakeBackend::new_for_tests(),
+        ))
+    }
+
+    fn test_entry(
+        backend: &Arc<Backend>,
+        hooks: Weak<SessionHooks>,
+        generation: i64,
+        callback: Callback,
+    ) -> Arc<SubEntry> {
+        Arc::new(SubEntry {
+            active: AtomicBool::new(true),
+            targets: Mutex::new(vec![(generation, HookTarget::Observe(ObserveKind::Tick))]),
+            packet_kinds: Vec::new(),
+            lifecycle: Arc::new(LifecycleControl::fake_for_tests()),
+            backend: Arc::downgrade(backend),
+            members: Weak::new(),
+            packets: None,
+            hooks,
+            callback: Mutex::new(callback),
+            errors: Mutex::new(VecDeque::new()),
+            state: Mutex::new(SubState {
+                in_flight: 0,
+                in_callback: false,
+                running_thread: None,
+                restored: false,
+            }),
+            idle: Condvar::new(),
+        })
+    }
+
     #[test]
     fn subscription_types_are_send_and_sync() {
         fn check<T: Send + Sync>() {}
@@ -1482,28 +946,8 @@ mod tests {
 
     #[test]
     fn error_queue_is_bounded_and_fifo() {
-        let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
-        let backend = Arc::new(Backend::Fake(
-            crate::session::tests::FakeBackend::new_for_tests(),
-        ));
-        let members = Weak::new();
-        let entry = Arc::new(SubEntry {
-            active: AtomicBool::new(true),
-            targets: Mutex::new(vec![(1, HookTarget::Observe(ObserveKind::Tick))]),
-            packet_kinds: Vec::new(),
-            lifecycle,
-            backend: Arc::downgrade(&backend),
-            members,
-            packets: None,
-            callback: Mutex::new(Callback::PreTick(Box::new(|| {}))),
-            errors: Mutex::new(VecDeque::new()),
-            state: Mutex::new(SubState {
-                in_flight: 0,
-                running_thread: None,
-                restored: false,
-            }),
-            idle: Condvar::new(),
-        });
+        let backend = fake_backend();
+        let entry = test_entry(&backend, Weak::new(), 1, Callback::PreTick(Box::new(|| {})));
         for i in 0..20 {
             entry.push_error(BridgeError::Jvm {
                 message: format!("err-{i}"),
@@ -1522,34 +966,20 @@ mod tests {
 
     #[test]
     fn self_unsubscribe_does_not_deadlock_while_in_flight() {
-        let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
-        let backend = Arc::new(Backend::Fake(
-            crate::session::tests::FakeBackend::new_for_tests(),
-        ));
+        let backend = fake_backend();
         let sub_slot: Arc<Mutex<Option<Subscription>>> = Arc::new(Mutex::new(None));
         let sub_slot_cb = sub_slot.clone();
-        let entry = Arc::new(SubEntry {
-            active: AtomicBool::new(true),
-            targets: Mutex::new(vec![(99, HookTarget::Observe(ObserveKind::PreTick))]),
-            packet_kinds: Vec::new(),
-            lifecycle,
-            backend: Arc::downgrade(&backend),
-            members: Weak::new(),
-            packets: None,
-            callback: Mutex::new(Callback::PreTick(Box::new(move || {
+        let entry = test_entry(
+            &backend,
+            Weak::new(),
+            99,
+            Callback::PreTick(Box::new(move || {
                 if let Some(sub) = sub_slot_cb.lock().unwrap().as_ref() {
                     sub.entry.mark_restored();
                     sub.unsubscribe().unwrap();
                 }
-            }))),
-            errors: Mutex::new(VecDeque::new()),
-            state: Mutex::new(SubState {
-                in_flight: 0,
-                running_thread: None,
-                restored: false,
-            }),
-            idle: Condvar::new(),
-        });
+            })),
+        );
         *sub_slot.lock().unwrap() = Some(Subscription {
             entry: entry.clone(),
         });
@@ -1557,5 +987,54 @@ mod tests {
         entry.invoke(0.0);
         drop(guard);
         assert!(!entry.is_active());
+    }
+
+    #[test]
+    fn reentrant_callback_is_rejected_and_recorded() {
+        let backend = fake_backend();
+        let hooks = Arc::new(SessionHooks::default());
+        let entry = test_entry(
+            &backend,
+            Arc::downgrade(&hooks),
+            100,
+            Callback::PreTick(Box::new(|| {})),
+        );
+        hooks.state.lock().unwrap().subs.push(entry.clone());
+
+        let outer = entry.enter_callback().expect("first entry succeeds");
+        assert!(entry.enter_callback().is_none());
+        let err = entry.take_error().expect("re-entry records error");
+        assert!(err.to_string().contains("re-entrant"));
+        drop(outer);
+
+        entry.mark_restored();
+        hooks.remove_restored(&entry);
+        assert!(hooks.state.lock().unwrap().subs.is_empty());
+    }
+
+    #[test]
+    fn release_preserves_unrestored_subscriptions_when_with_env_fails() {
+        let backend = fake_backend();
+        let hooks = Arc::new(SessionHooks::default());
+        let entry = test_entry(
+            &backend,
+            Arc::downgrade(&hooks),
+            101,
+            Callback::PreTick(Box::new(|| {})),
+        );
+        {
+            let mut state = hooks.state.lock().unwrap();
+            state.native_acquired = true;
+            state.subs.push(entry.clone());
+        }
+
+        // FakeBackend::with_env returns Err before executing the closure.
+        assert!(hooks.release(&backend).is_err());
+        let state = hooks.state.lock().unwrap();
+        assert_eq!(state.subs.len(), 1);
+        assert!(Arc::ptr_eq(&state.subs[0], &entry));
+        assert!(state.native_acquired);
+        assert!(!entry.is_active());
+        assert!(!entry.is_restored());
     }
 }

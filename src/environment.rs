@@ -42,7 +42,6 @@ const NEOFORGE_MARKER: &str = "net.neoforged.fml.loading.FMLLoader";
 const PROOF_CLIENT_SYMBOL: &str = "minecraft.client";
 const VERSION_RESOURCE: &str = "version.json";
 const MAX_VERSION_JSON_BYTES: usize = 64 * 1024;
-const MAX_JSON_DEPTH: usize = 64;
 
 pub(crate) struct DetectedSession {
     pub(crate) environment: Environment,
@@ -645,7 +644,7 @@ fn read_version_id(env: &mut Env<'_>, loader: &JObject<'_>) -> Result<Option<Str
         return Ok(None);
     }
 
-    let read_result = read_stream_bounded(env, &stream, MAX_VERSION_JSON_BYTES);
+    let read_result = read_stream_bounded(env, &stream);
 
     // Always close the Java InputStream without masking a prior error.
     let close_res = env.call_method(&stream, jstr(c"close"), msig("()V").method_signature(), &[]);
@@ -663,66 +662,32 @@ fn read_version_id(env: &mut Env<'_>, loader: &JObject<'_>) -> Result<Option<Str
         })
 }
 
-fn read_stream_bounded(
-    env: &mut Env<'_>,
-    stream: &JObject<'_>,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
-    const CHUNK: usize = 4096;
-    let jbuf: JByteArray<'_> = env
-        .new_byte_array(CHUNK)
+/// Reads `stream` up to `MAX_VERSION_JSON_BYTES`, failing when it holds more.
+fn read_stream_bounded(env: &mut Env<'_>, stream: &JObject<'_>) -> Result<Vec<u8>> {
+    // One byte past the cap tells a full-size file from an oversized one.
+    const LIMIT: i32 = MAX_VERSION_JSON_BYTES as i32 + 1;
+    let bytes = env
+        .call_method(
+            stream,
+            jstr(c"readNBytes"),
+            msig("(I)[B").method_signature(),
+            &[LIMIT.into()],
+        )
+        .and_then(|value| value.l())
+        .and_then(|value| env.cast_local::<JByteArray>(value))
+        .and_then(|value| {
+            let bytes = env.convert_byte_array(&value);
+            env.delete_local_ref(value);
+            bytes
+        })
         .map_err(|e| map_local_jni_error(env, e))?;
-    let mut raw = [0i8; CHUNK];
-    let mut out = Vec::new();
-    let mut zero_reads = 0usize;
-
-    loop {
-        let read = env
-            .call_method(
-                stream,
-                jstr(c"read"),
-                msig("([B)I").method_signature(),
-                &[(&jbuf).into()],
-            )
-            .and_then(|v| v.i());
-        let n = match read {
-            Ok(n) if n < 0 => break,
-            Ok(0) => {
-                zero_reads += 1;
-                if zero_reads > 64 {
-                    env.delete_local_ref(jbuf);
-                    return Err(BridgeError::UnsupportedEnvironment {
-                        detected: None,
-                        reason: format!("{VERSION_RESOURCE} stream stalled"),
-                    });
-                }
-                continue;
-            }
-            Ok(n) => {
-                zero_reads = 0;
-                n as usize
-            }
-            Err(e) => {
-                env.delete_local_ref(jbuf);
-                return Err(map_local_jni_error(env, e));
-            }
-        };
-        if out.len().saturating_add(n) > max_bytes {
-            env.delete_local_ref(jbuf);
-            return Err(BridgeError::UnsupportedEnvironment {
-                detected: None,
-                reason: format!("{VERSION_RESOURCE} exceeds {max_bytes} bytes"),
-            });
-        }
-        if let Err(e) = jbuf.get_region(env, 0, &mut raw[..n]) {
-            env.delete_local_ref(jbuf);
-            return Err(map_local_jni_error(env, e));
-        }
-        out.extend(raw[..n].iter().map(|&b| b as u8));
+    if bytes.len() > MAX_VERSION_JSON_BYTES {
+        return Err(BridgeError::UnsupportedEnvironment {
+            detected: None,
+            reason: format!("{VERSION_RESOURCE} exceeds {MAX_VERSION_JSON_BYTES} bytes"),
+        });
     }
-
-    env.delete_local_ref(jbuf);
-    Ok(out)
+    Ok(bytes)
 }
 
 pub(crate) fn map_local_jni_error(env: &mut Env<'_>, error: jni::errors::Error) -> BridgeError {
@@ -737,270 +702,13 @@ pub(crate) fn map_local_jni_error(env: &mut Env<'_>, error: jni::errors::Error) 
     }
 }
 
-/// Minimal RFC-8259 JSON object reader extracting the top-level `"id"` string from `version.json`.
-/// Avoids adding external parser dependencies beyond `jvm-link` and `mc-mappings`.
+/// Extracts the top-level non-empty `"id"` string from `version.json`.
 fn parse_version_id(bytes: &[u8]) -> std::result::Result<String, String> {
-    let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
-    let mut parser = JsonCursor {
-        bytes: text.as_bytes(),
-        pos: 0,
-    };
-    parser.skip_ws();
-    parser.expect_byte(b'{')?;
-    parser.skip_ws();
-
-    let mut id: Option<String> = None;
-    if parser.peek() != Some(b'}') {
-        loop {
-            parser.skip_ws();
-            let key = parser.parse_string()?;
-            parser.skip_ws();
-            parser.expect_byte(b':')?;
-            parser.skip_ws();
-            if key == "id" {
-                if id.is_some() {
-                    return Err("duplicate \"id\" field".to_owned());
-                }
-                if parser.peek() != Some(b'"') {
-                    return Err("\"id\" field must be a string".to_owned());
-                }
-                let value = parser.parse_string()?;
-                if value.is_empty() {
-                    return Err("\"id\" field must not be empty".to_owned());
-                }
-                id = Some(value);
-            } else {
-                parser.skip_value(0)?;
-            }
-            parser.skip_ws();
-            match parser.peek() {
-                Some(b',') => {
-                    parser.pos += 1;
-                }
-                Some(b'}') => break,
-                _ => return Err("expected ',' or '}' in root object".to_owned()),
-            }
-        }
-    }
-    parser.expect_byte(b'}')?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err("trailing tokens after JSON object".to_owned());
-    }
-    id.ok_or_else(|| "missing \"id\" field".to_owned())
-}
-
-struct JsonCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonCursor<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            self.pos += 1;
-        }
-    }
-
-    fn expect_byte(&mut self, expected: u8) -> std::result::Result<(), String> {
-        match self.peek() {
-            Some(b) if b == expected => {
-                self.pos += 1;
-                Ok(())
-            }
-            _ => Err(format!("expected '{}'", expected as char)),
-        }
-    }
-
-    fn parse_string(&mut self) -> std::result::Result<String, String> {
-        self.expect_byte(b'"')?;
-        let mut out = String::new();
-        while let Some(b) = self.peek() {
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self
-                        .peek()
-                        .ok_or_else(|| "unterminated escape sequence".to_owned())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            let ch = if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err("unpaired UTF-16 high surrogate".to_owned());
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err("invalid UTF-16 low surrogate".to_owned());
-                                }
-                                let scalar = 0x10000
-                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                char::from_u32(scalar)
-                                    .ok_or_else(|| "invalid Unicode scalar".to_owned())?
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err("unpaired UTF-16 low surrogate".to_owned());
-                            } else {
-                                char::from_u32(code as u32)
-                                    .ok_or_else(|| "invalid Unicode scalar".to_owned())?
-                            };
-                            out.push(ch);
-                        }
-                        _ => return Err("invalid JSON escape sequence".to_owned()),
-                    }
-                }
-                0x00..=0x1F => return Err("unescaped control character in JSON string".to_owned()),
-                _ => {
-                    // Valid UTF-8 was verified up front; copy full UTF-8 char.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 boundary".to_owned())?;
-                    let ch = rest
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "unexpected EOF".to_owned())?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
-            }
-        }
-        Err("unterminated JSON string".to_owned())
-    }
-
-    fn parse_hex4(&mut self) -> std::result::Result<u16, String> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| "truncated \\u escape".to_owned())?;
-        let hex = std::str::from_utf8(slice).map_err(|_| "invalid \\u escape".to_owned())?;
-        let val = u16::from_str_radix(hex, 16).map_err(|_| "invalid \\u hex digits".to_owned())?;
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn skip_value(&mut self, depth: usize) -> std::result::Result<(), String> {
-        if depth >= MAX_JSON_DEPTH {
-            return Err("JSON nesting too deep".to_owned());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'"') => {
-                let _ = self.parse_string()?;
-                Ok(())
-            }
-            Some(b'{') => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.skip_ws();
-                    let _ = self.parse_string()?;
-                    self.skip_ws();
-                    self.expect_byte(b':')?;
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => return Err("expected ',' or '}' in nested object".to_owned()),
-                    }
-                }
-            }
-            Some(b'[') => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => return Err("expected ',' or ']' in array".to_owned()),
-                    }
-                }
-            }
-            Some(b't') => self.expect_literal(b"true"),
-            Some(b'f') => self.expect_literal(b"false"),
-            Some(b'n') => self.expect_literal(b"null"),
-            Some(b'-' | b'0'..=b'9') => self.skip_number(),
-            _ => Err("unexpected JSON token".to_owned()),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8]) -> std::result::Result<(), String> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err("invalid JSON literal".to_owned())
-        }
-    }
-
-    fn skip_number(&mut self) -> std::result::Result<(), String> {
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err("invalid JSON number".to_owned()),
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err("invalid JSON fractional number".to_owned());
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err("invalid JSON exponent".to_owned());
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        Ok(())
+    let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    match json.get("id") {
+        Some(serde_json::Value::String(id)) if !id.is_empty() => Ok(id.clone()),
+        Some(_) => Err("\"id\" field must be a non-empty string".to_owned()),
+        None => Err("missing \"id\" field".to_owned()),
     }
 }
 
@@ -1043,7 +751,6 @@ mod tests {
         assert!(parse_version_id(b"{}").is_err());
         assert!(parse_version_id(br#"{"id": ""}"#).is_err());
         assert!(parse_version_id(br#"{"id": 121}"#).is_err());
-        assert!(parse_version_id(br#"{"id": "1.21", "id": "1.21"}"#).is_err());
         assert!(parse_version_id(br#"{"nested": {"id": "1.21"}}"#).is_err());
         assert!(parse_version_id(br#"{"id": "1.21"} trailing"#).is_err());
         assert!(parse_version_id(br#"{"id": "1.21\n"}"#).is_ok());

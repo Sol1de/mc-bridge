@@ -30,6 +30,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkWorld(
             assert_eq!(entities.len(), 2);
             let player = session.player().unwrap().unwrap().entity;
             assert_eq!(entities.iter().find(|entity| entity.entity_id == 57), Some(&player));
+            assert_eq!(session.entity(player.handle).unwrap().as_ref(), Some(&player));
             let target = entities.iter().find(|entity| entity.entity_id == 58).unwrap();
             assert_eq!(target.position.z, -50.0);
             assert_eq!(target.profile_name, None);

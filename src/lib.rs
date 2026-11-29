@@ -8,6 +8,7 @@
 compile_error!("mc-bridge targets Windows x64 only.");
 
 mod actions;
+mod bytecode;
 mod client_state;
 mod dispatch;
 mod environment;

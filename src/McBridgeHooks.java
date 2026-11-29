@@ -1,6 +1,10 @@
 package java.lang;
 
 public final class McBridgeHooks {
+    // Set by mc-bridge when it defines this class; detects a stale class from an earlier build.
+    static String build;
+    // Token of the mc-bridge library copy driving these hooks (0 when none); copies must not share.
+    static long owner;
     private static final Object GATE = new Object();
     private static final ThreadLocal<Object> REPLACEMENT = new ThreadLocal<>();
     private static final ThreadLocal<int[]> IN_TICK = new ThreadLocal<>();
@@ -19,6 +23,13 @@ public final class McBridgeHooks {
     public static void exitTick() {
         int[] depth = IN_TICK.get();
         if (depth != null && depth[0] > 0) depth[0]--;
+    }
+
+    // Claims (owned) or releases the hooks for token in one step; false when another copy owns them.
+    static synchronized boolean claim(long token, boolean owned) {
+        if (owner != 0 && owner != token) return false;
+        owner = owned ? token : 0;
+        return true;
     }
 
     static void enable() {

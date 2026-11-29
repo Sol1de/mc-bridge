@@ -131,6 +131,7 @@ version = "0.1.0"
 dependencies = [
  "jvm-link",
  "mc-mappings",
+ "serde_json",
 ]
 
 [[package]]

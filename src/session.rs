@@ -5,10 +5,7 @@ use crate::packets::{SessionPackets, release_all_on_disconnect};
 use crate::timing_hooks::TimingHooks;
 use crate::world::WorldCache;
 use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
-use jvm_link::jni::{
-    self, Env,
-    objects::{JClass, JObject},
-};
+use jvm_link::jni::{self, Env, objects::JObject};
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::ThreadId,
@@ -132,13 +129,14 @@ impl SessionContext {
 /// Owned Minecraft session backed by a borrowed `jvm-link` connection.
 pub struct Session {
     pub(crate) lifecycle: Arc<LifecycleControl>,
-    pub(crate) backend: Arc<Backend>,
     context: SessionContext,
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) world_cache: Arc<Mutex<WorldCache>>,
     pub(crate) timing_hooks: Arc<TimingHooks>,
     pub(crate) hooks: Arc<SessionHooks>,
     pub(crate) packets: Arc<SessionPackets>,
+    // Last field so `jvm_link::Connection` drops after every field holding JNI refs.
+    pub(crate) backend: Arc<Backend>,
 }
 
 pub(crate) struct LifecycleControl {
@@ -159,7 +157,7 @@ impl LifecycleControl {
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn fake_for_tests() -> Self {
         Self {
             lifecycle: Mutex::new(Lifecycle {
@@ -267,11 +265,22 @@ impl Session {
                     Ok(())
                 })
             });
-            let dispatcher = dispatcher.clone();
-            resources.push(move |backend| dispatcher.release(backend));
+            let dispatcher_for_release = dispatcher.clone();
+            resources.push(move |backend| dispatcher_for_release.release(backend));
             let timing = timing_hooks.clone();
             let members = members.clone();
-            resources.push(move |backend| timing.release(backend, &members));
+            let dispatcher_for_timing = dispatcher.clone();
+            let backend_for_timing = Arc::downgrade(&arc_backend);
+            resources.push(move |backend| {
+                let backend_arc = backend_for_timing
+                    .upgrade()
+                    .ok_or(BridgeError::Disconnected)?;
+                timing.release(
+                    backend,
+                    &members,
+                    Some((&dispatcher_for_timing, &backend_arc, &members)),
+                )
+            });
             let session_packets = packets.clone();
             resources.push(move |backend| {
                 session_packets.discard_all(backend);
@@ -312,7 +321,7 @@ impl Session {
     }
 
     /// Selected `mc-mappings` profile for this session.
-    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
+    #[allow(dead_code)] // Used only by the Java 21 technical host.
     pub(crate) fn selection(&self) -> Option<mc_mappings::Selection<'static>> {
         self.context.members.as_ref().map(|m| m.selection())
     }
@@ -377,7 +386,6 @@ impl Session {
         self.disconnect_with_timeout(DRAIN_TIMEOUT)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn disconnect_with_timeout(&self, timeout: Duration) -> Result<()> {
         let mut guard = {
             let mut lifecycle = self.lock();
@@ -403,23 +411,16 @@ impl Session {
         {
             let current = std::thread::current().id();
             let deadline = Instant::now() + timeout;
+            let busy = |active: usize| BridgeError::Jvm {
+                message: format!("session busy ({active} active operation(s))"),
+            };
             let mut lifecycle = self.lock();
             while !lifecycle.active_threads.is_empty() {
                 if lifecycle.active_threads.contains(&current) {
-                    return Err(BridgeError::Jvm {
-                        message: format!(
-                            "session busy ({} active operation(s))",
-                            lifecycle.active_threads.len()
-                        ),
-                    });
+                    return Err(busy(lifecycle.active_threads.len()));
                 }
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(BridgeError::Jvm {
-                        message: format!(
-                            "session busy ({} active operation(s))",
-                            lifecycle.active_threads.len()
-                        ),
-                    });
+                    return Err(busy(lifecycle.active_threads.len()));
                 };
                 let (next, wait_result) = self
                     .lifecycle
@@ -428,12 +429,7 @@ impl Session {
                     .unwrap_or_else(|e| e.into_inner());
                 lifecycle = next;
                 if wait_result.timed_out() && !lifecycle.active_threads.is_empty() {
-                    return Err(BridgeError::Jvm {
-                        message: format!(
-                            "session busy ({} active operation(s))",
-                            lifecycle.active_threads.len()
-                        ),
-                    });
+                    return Err(busy(lifecycle.active_threads.len()));
                 }
             }
             guard.resources = std::mem::take(&mut lifecycle.resources);
@@ -452,7 +448,7 @@ impl Session {
     }
 
     /// Runs a crate-internal JNI operation inside a `jvm-link` scope while connected.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))] // Used only by tests and the Java 21 technical host.
     pub(crate) fn with_env<T>(
         &self,
         operation: impl for<'local> FnOnce(&mut Env<'local>) -> jvm_link::Result<T>,
@@ -462,7 +458,6 @@ impl Session {
     }
 
     /// Runs a crate-internal JNI operation with access to this session's [`MemberCache`].
-    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
     pub(crate) fn with_members<T>(
         &self,
         operation: impl for<'local> FnOnce(&mut Env<'local>, &MemberCache) -> Result<T>,
@@ -472,47 +467,6 @@ impl Session {
             return Err(BridgeError::Disconnected);
         };
         self.backend.with_env(|env| Ok(operation(env, members)))?
-    }
-
-    /// Invalidates cached class globals and member IDs for this session while keeping it connected.
-    #[allow(dead_code)] // Used by cache invalidation paths and the Java 21 technical host.
-    pub(crate) fn invalidate_member_cache(&self) -> Result<()> {
-        self.with_members(|env, members| members.invalidate_in_env(env))
-    }
-
-    /// Runs a crate-internal JNI operation with a local reference to the discovered game
-    /// `ClassLoader`, usable from both Java and native threads.
-    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
-    pub(crate) fn with_game_class_loader<T>(
-        &self,
-        operation: impl for<'local> FnOnce(&mut Env<'local>, &JObject<'local>) -> jvm_link::Result<T>,
-    ) -> Result<T> {
-        self.with_members(|env, members| {
-            let local_loader = members.local_class_loader(env)?;
-            let result = operation(env, &local_loader);
-            env.delete_local_ref(local_loader);
-            match result {
-                Ok(value) => Ok(value),
-                Err(jvm_link::Error::Operation(jni_err)) => {
-                    Err(environment::map_local_jni_error(env, jni_err))
-                }
-                Err(other) => Err(map_jvm_error(other)),
-            }
-        })
-    }
-
-    /// Loads a class by slash-separated JVM internal name through the discovered game
-    /// classloader inside a JNI scope (works from unattached native threads).
-    #[allow(dead_code)] // Used by upcoming domain operations and the Java 21 technical host.
-    pub(crate) fn with_loaded_class<T>(
-        &self,
-        internal_name: &str,
-        operation: impl for<'local> FnOnce(&mut Env<'local>, JClass<'local>) -> jvm_link::Result<T>,
-    ) -> Result<T> {
-        self.with_game_class_loader(|env, loader| {
-            let cls = environment::load_class(env, loader, internal_name)?;
-            operation(env, cls)
-        })
     }
 
     pub(crate) fn admit(&self) -> Result<OperationGuard> {
@@ -563,12 +517,18 @@ impl Drop for Session {
         self.dispatcher.close();
         let resources = std::mem::take(&mut lifecycle.resources);
         drop(lifecycle);
+        // Like disconnect, deliver held packets before discard_all drops them.
+        if let Some(members) = &self.context.members {
+            let _ =
+                release_all_on_disconnect(&self.packets, &self.dispatcher, &self.backend, members);
+        }
         let mut guard = InitGuard {
             backend: &self.backend,
             resources,
             armed: true,
         };
         let _ = guard.resources.release_best_effort(guard.backend);
+        self.dispatcher.clear_task_class(guard.backend);
         guard.armed = false;
         guard.backend.close_on_drop();
     }
@@ -590,7 +550,6 @@ pub(crate) struct InitResources {
 }
 
 impl InitResources {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push(&mut self, release: impl FnMut(&Backend) -> Result<()> + Send + 'static) {
         self.items.push(Box::new(release));
     }
@@ -635,7 +594,6 @@ impl Backend {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_env<T>(
         &self,
         operation: impl for<'local> FnOnce(&mut Env<'local>) -> jvm_link::Result<T>,

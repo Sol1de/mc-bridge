@@ -11,7 +11,10 @@ use jvm_link::jni::{
     strings::JNIString,
 };
 use mc_mappings::{ClassId, FieldId, MethodId, ResolveError, ResolvedMember, Selection};
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 /// Semantic symbols with version-specific JVM descriptors.
 pub(crate) const SYM_ENTITY_FALL_DISTANCE: &str = "minecraft.entity.fall_distance";
@@ -34,7 +37,6 @@ pub(crate) struct ExpectedField {
 }
 
 impl ExpectedField {
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) const fn instance(ty: JavaType) -> Self {
         Self {
             is_static: false,
@@ -42,7 +44,6 @@ impl ExpectedField {
         }
     }
 
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) const fn static_field(ty: JavaType) -> Self {
         Self {
             is_static: true,
@@ -60,7 +61,6 @@ pub(crate) struct ExpectedMethod<'a> {
 }
 
 impl<'a> ExpectedMethod<'a> {
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) const fn instance(args: &'a [JavaType], ret: ReturnType) -> Self {
         Self {
             is_static: false,
@@ -69,7 +69,6 @@ impl<'a> ExpectedMethod<'a> {
         }
     }
 
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) const fn static_method(args: &'a [JavaType], ret: ReturnType) -> Self {
         Self {
             is_static: true,
@@ -94,12 +93,11 @@ pub(crate) enum MethodHandle {
 }
 
 /// Resolved, signature-checked field metadata returned from [`MemberCache`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ResolvedField {
-    pub(crate) owner_runtime: String,
+    pub(crate) owner_runtime: &'static str,
     pub(crate) handle: FieldHandle,
     pub(crate) ty: JavaType,
-    pub(crate) descriptor: String,
 }
 
 impl ResolvedField {
@@ -117,7 +115,6 @@ impl ResolvedField {
         }
     }
 
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) fn static_id(&self, symbol: &str) -> Result<JStaticFieldID> {
         match self.handle {
             FieldHandle::Static(id) => Ok(id),
@@ -130,13 +127,12 @@ impl ResolvedField {
 }
 
 /// Resolved, signature-checked method metadata returned from [`MemberCache`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ResolvedMethod {
-    pub(crate) owner_runtime: String,
+    pub(crate) owner_runtime: &'static str,
     pub(crate) handle: MethodHandle,
     pub(crate) args: Vec<JavaType>,
     pub(crate) ret: ReturnType,
-    pub(crate) descriptor: String,
 }
 
 impl ResolvedMethod {
@@ -154,7 +150,6 @@ impl ResolvedMethod {
         }
     }
 
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) fn static_id(&self, symbol: &str) -> Result<JStaticMethodID> {
         match self.handle {
             MethodHandle::Static(id) => Ok(id),
@@ -200,17 +195,13 @@ pub(crate) fn unpack_packet_degrees(packed: i8) -> f32 {
 }
 
 pub(crate) fn classify_fall_distance(member: &ResolvedMember<'_>) -> Result<FallDistanceType> {
-    classify_fall_distance_parts(member.is_static, &member.descriptor)
-}
-
-fn classify_fall_distance_parts(is_static: bool, descriptor: &str) -> Result<FallDistanceType> {
-    if is_static {
+    if member.is_static {
         return Err(signature_mismatch(
             SYM_ENTITY_FALL_DISTANCE,
             "expected instance field, resolved static field",
         ));
     }
-    match descriptor {
+    match member.descriptor.as_str() {
         "F" => Ok(FallDistanceType::Float),
         "D" => Ok(FallDistanceType::Double),
         _ => Err(signature_mismatch(
@@ -224,15 +215,7 @@ pub(crate) fn classify_get_fov(
     selection: Selection<'_>,
     member: &ResolvedMember<'_>,
 ) -> Result<FovReturnType> {
-    classify_get_fov_parts(selection, member.is_static, &member.descriptor)
-}
-
-fn classify_get_fov_parts(
-    selection: Selection<'_>,
-    is_static: bool,
-    descriptor: &str,
-) -> Result<FovReturnType> {
-    if is_static {
+    if member.is_static {
         return Err(signature_mismatch(
             SYM_GAME_RENDERER_GET_FOV,
             "expected instance method, resolved static method",
@@ -241,9 +224,9 @@ fn classify_get_fov_parts(
     let camera_runtime = resolve_class_mapping(selection, SYM_CAMERA)?;
     let expected_double = format!("(L{camera_runtime};FZ)D");
     let expected_float = format!("(L{camera_runtime};FZ)F");
-    if descriptor == expected_double {
+    if member.descriptor == expected_double {
         Ok(FovReturnType::Double)
-    } else if descriptor == expected_float {
+    } else if member.descriptor == expected_float {
         Ok(FovReturnType::Float)
     } else {
         Err(signature_mismatch(
@@ -257,15 +240,7 @@ pub(crate) fn classify_cooldown_percent(
     selection: Selection<'_>,
     member: &ResolvedMember<'_>,
 ) -> Result<CooldownPercentArg> {
-    classify_cooldown_percent_parts(selection, member.is_static, &member.descriptor)
-}
-
-fn classify_cooldown_percent_parts(
-    selection: Selection<'_>,
-    is_static: bool,
-    descriptor: &str,
-) -> Result<CooldownPercentArg> {
-    if is_static {
+    if member.is_static {
         return Err(signature_mismatch(
             SYM_ITEM_COOLDOWNS_GET_PERCENT,
             "expected instance method, resolved static method",
@@ -275,9 +250,9 @@ fn classify_cooldown_percent_parts(
     let item_stack_runtime = resolve_class_mapping(selection, SYM_ITEM_STACK)?;
     let expected_item = format!("(L{item_runtime};F)F");
     let expected_item_stack = format!("(L{item_stack_runtime};F)F");
-    if descriptor == expected_item {
+    if member.descriptor == expected_item {
         Ok(CooldownPercentArg::Item)
-    } else if descriptor == expected_item_stack {
+    } else if member.descriptor == expected_item_stack {
         Ok(CooldownPercentArg::ItemStack)
     } else {
         Err(signature_mismatch(
@@ -291,21 +266,13 @@ pub(crate) fn classify_move_entity_rot(
     symbol: &str,
     member: &ResolvedMember<'_>,
 ) -> Result<MoveEntityRotType> {
-    classify_move_entity_rot_parts(symbol, member.is_static, &member.descriptor)
-}
-
-fn classify_move_entity_rot_parts(
-    symbol: &str,
-    is_static: bool,
-    descriptor: &str,
-) -> Result<MoveEntityRotType> {
-    if is_static {
+    if member.is_static {
         return Err(signature_mismatch(
             symbol,
             "expected instance method, resolved static method",
         ));
     }
-    match descriptor {
+    match member.descriptor.as_str() {
         "()B" => Ok(MoveEntityRotType::Byte),
         "()F" => Ok(MoveEntityRotType::Float),
         _ => Err(signature_mismatch(
@@ -317,13 +284,14 @@ fn classify_move_entity_rot_parts(
 
 struct CacheState {
     destroyed: bool,
-    generation: u64,
     class_loader: Option<Global<JObject<'static>>>,
     /// Strong global references keyed by JVM runtime internal class name.
     /// Pinning declaring classes keeps all cached `jfieldID`/`jmethodID` valid per JNI spec.
     classes: HashMap<String, Global<JClass<'static>>>,
-    fields: HashMap<String, ResolvedField>,
-    methods: HashMap<String, ResolvedMethod>,
+    fields: HashMap<String, Arc<ResolvedField>>,
+    methods: HashMap<String, Arc<ResolvedMethod>>,
+    scancodes: HashMap<i32, Option<i32>>,
+    cooldown_arg: Option<CooldownPercentArg>,
 }
 
 /// Session- and classloader-scoped cache of Java `Class<?>` globals and JNI member IDs.
@@ -344,13 +312,37 @@ impl MemberCache {
             selection,
             state: Mutex::new(CacheState {
                 destroyed: false,
-                generation: 0,
                 class_loader: Some(game_class_loader),
                 classes: HashMap::new(),
                 fields: HashMap::new(),
                 methods: HashMap::new(),
+                scancodes: HashMap::new(),
+                cooldown_arg: None,
             }),
         }
+    }
+
+    pub(crate) fn cached_scancode_key(
+        &self,
+        scancode: i32,
+        resolve: impl FnOnce() -> Result<Option<i32>>,
+    ) -> Result<Option<i32>> {
+        {
+            let state = self.lock();
+            if state.destroyed {
+                return Err(BridgeError::Disconnected);
+            }
+            if let Some(&token) = state.scancodes.get(&scancode) {
+                return Ok(token);
+            }
+        }
+        let token = resolve()?;
+        let mut state = self.lock();
+        if state.destroyed {
+            return Err(BridgeError::Disconnected);
+        }
+        state.scancodes.insert(scancode, token);
+        Ok(token)
     }
 
     pub(crate) fn selection(&self) -> Selection<'static> {
@@ -358,7 +350,6 @@ impl MemberCache {
     }
 
     /// Returns whether `symbol` exists in the session's Minecraft version according to `mc-mappings`.
-    #[allow(dead_code)] // Used by version-scoped operations and tests.
     pub(crate) fn is_symbol_in_version(&self, symbol: &str) -> bool {
         self.selection
             .dataset
@@ -379,96 +370,16 @@ impl MemberCache {
         state.destroyed && state.class_loader.is_none() && state.classes.is_empty()
     }
 
-    /// Returns a fresh local reference to the bound game `ClassLoader`.
-    pub(crate) fn local_class_loader<'local>(
-        &self,
-        env: &mut Env<'local>,
-    ) -> Result<JObject<'local>> {
-        let state = self.lock();
-        if state.destroyed {
-            return Err(BridgeError::Disconnected);
-        }
-        let Some(loader) = state.class_loader.as_ref() else {
-            return Err(BridgeError::Disconnected);
-        };
-        env.new_local_ref(loader)
-            .map_err(|e| map_local_jni_error(env, e))
-    }
-
-    /// Invalidates all cached class globals and member IDs while keeping the session and
-    /// classloader alive. Must be called inside an active `jvm-link` `Env` scope so `Global`
-    /// references are deleted without attaching a thread via `jni`.
-    #[allow(dead_code)] // Used by session invalidation and technical host tests.
-    pub(crate) fn invalidate_in_env(&self, _env: &mut Env<'_>) -> Result<()> {
-        let dropped_classes = {
-            let mut state = self.lock();
-            if state.destroyed {
-                return Err(BridgeError::Disconnected);
-            }
-            state.generation = state.generation.wrapping_add(1);
-            state.fields.clear();
-            state.methods.clear();
-            std::mem::take(&mut state.classes)
-        };
-        drop(dropped_classes);
-        Ok(())
-    }
-
-    /// Verifies that the cache is still bound to `loader`. If `loader` is a different Java
-    /// `ClassLoader` instance, invalidates all cached classes/members and rebinds to `loader`.
-    /// Returns `Ok(true)` if the classloader changed and the cache was invalidated.
-    #[allow(dead_code)] // Used by technical host tests and future classloader change checks.
-    pub(crate) fn ensure_class_loader_in_env(
-        &self,
-        env: &mut Env<'_>,
-        loader: &JObject<'_>,
-    ) -> Result<bool> {
-        if loader.is_null() {
-            return Err(BridgeError::Jvm {
-                message: "cannot bind member cache to null classloader".to_owned(),
-            });
-        }
-        let current = self.local_class_loader(env)?;
-        let same = env
-            .is_same_object(&current, loader)
-            .map_err(|e| map_local_jni_error(env, e));
-        env.delete_local_ref(current);
-        if same? {
-            return Ok(false);
-        }
-
-        let new_global = env
-            .new_global_ref(loader)
-            .map_err(|e| map_local_jni_error(env, e))?;
-
-        let (dropped_classes, dropped_loader) = {
-            let mut state = self.lock();
-            if state.destroyed {
-                drop(state);
-                drop(new_global);
-                return Err(BridgeError::Disconnected);
-            }
-            state.generation = state.generation.wrapping_add(1);
-            state.fields.clear();
-            state.methods.clear();
-            let old_classes = std::mem::take(&mut state.classes);
-            let old_loader = state.class_loader.replace(new_global);
-            (old_classes, old_loader)
-        };
-        drop(dropped_classes);
-        drop(dropped_loader);
-        Ok(true)
-    }
-
     /// Permanently destroys the cache and releases all `Global` references (`JClass`es first,
     /// then the bound `ClassLoader`). Must be called inside an active `jvm-link` `Env` scope.
     pub(crate) fn destroy_in_env(&self, _env: &mut Env<'_>) {
         let (dropped_classes, dropped_loader) = {
             let mut state = self.lock();
             state.destroyed = true;
-            state.generation = state.generation.wrapping_add(1);
             state.fields.clear();
             state.methods.clear();
+            state.scancodes.clear();
+            state.cooldown_arg = None;
             (
                 std::mem::take(&mut state.classes),
                 state.class_loader.take(),
@@ -480,7 +391,6 @@ impl MemberCache {
 
     /// Resolves and caches a Minecraft class by semantic identifier, returning a local `JClass`
     /// tied to the current JNI scope.
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) fn class<'local>(
         &self,
         env: &mut Env<'local>,
@@ -490,39 +400,23 @@ impl MemberCache {
         self.class_by_runtime_name(env, runtime_name)
     }
 
-    /// Like [`Self::class`], but returns `Ok(None)` when `symbol` is version-scoped to another
-    /// Minecraft version (`ResolveError::AbsentInVersion`).
-    #[allow(dead_code)] // Used by version-scoped operations and technical host tests.
-    pub(crate) fn try_class<'local>(
-        &self,
-        env: &mut Env<'local>,
-        symbol: &str,
-    ) -> Result<Option<JClass<'local>>> {
-        match resolve_class_mapping_opt(self.selection, symbol)? {
-            Some(runtime_name) => self.class_by_runtime_name(env, runtime_name).map(Some),
-            None => Ok(None),
-        }
-    }
-
     /// Returns a local `JClass` for the declaring class of a resolved field (for static access).
-    #[allow(dead_code)] // Used by static field access and technical host tests.
     pub(crate) fn field_owner_class<'local>(
         &self,
         env: &mut Env<'local>,
         field: &ResolvedField,
     ) -> Result<JClass<'local>> {
-        self.class_by_runtime_name(env, &field.owner_runtime)
+        self.class_by_runtime_name(env, field.owner_runtime)
     }
 
     /// Returns a local `JClass` for the declaring class of a resolved method (for static calls
     /// and `<init>` constructors).
-    #[allow(dead_code)] // Used by static method/constructor calls and technical host tests.
     pub(crate) fn method_owner_class<'local>(
         &self,
         env: &mut Env<'local>,
         method: &ResolvedMethod,
     ) -> Result<JClass<'local>> {
-        self.class_by_runtime_name(env, &method.owner_runtime)
+        self.class_by_runtime_name(env, method.owner_runtime)
     }
 
     /// Returns a local `JClass` for a runtime internal class name, caching its `Global<JClass>`.
@@ -531,169 +425,113 @@ impl MemberCache {
         env: &mut Env<'local>,
         runtime_name: &str,
     ) -> Result<JClass<'local>> {
-        loop {
-            let (observed_gen, local_loader) = {
-                let state = self.lock();
-                if state.destroyed {
-                    return Err(BridgeError::Disconnected);
-                }
-                if let Some(global) = state.classes.get(runtime_name) {
-                    return env
-                        .new_local_ref(global)
-                        .map_err(|e| map_local_jni_error(env, e));
-                }
-                let Some(loader) = state.class_loader.as_ref() else {
-                    return Err(BridgeError::Disconnected);
-                };
-                let local_loader = env
-                    .new_local_ref(loader)
-                    .map_err(|e| map_local_jni_error(env, e))?;
-                (state.generation, local_loader)
-            };
-
-            let loaded = load_class(env, &local_loader, runtime_name);
-            env.delete_local_ref(local_loader);
-            let cls = loaded.map_err(|e| map_jvm_link_local_error(env, e))?;
-
-            let global = match env.new_global_ref(&cls) {
-                Ok(g) => g,
-                Err(e) => {
-                    env.delete_local_ref(cls);
-                    return Err(map_local_jni_error(env, e));
-                }
-            };
-
-            enum InsertOutcome<'local> {
-                Inserted(JClass<'local>),
-                Existing {
-                    local: Result<JClass<'local>>,
-                    unused_local: JClass<'local>,
-                    unused_global: Global<JClass<'static>>,
-                },
-                Destroyed {
-                    unused_local: JClass<'local>,
-                    unused_global: Global<JClass<'static>>,
-                },
-                Retry {
-                    unused_local: JClass<'local>,
-                    unused_global: Global<JClass<'static>>,
-                },
+        let local_loader = {
+            let state = self.lock();
+            if state.destroyed {
+                return Err(BridgeError::Disconnected);
             }
-
-            let outcome = {
-                let mut state = self.lock();
-                if state.destroyed {
-                    InsertOutcome::Destroyed {
-                        unused_local: cls,
-                        unused_global: global,
-                    }
-                } else if state.generation != observed_gen {
-                    InsertOutcome::Retry {
-                        unused_local: cls,
-                        unused_global: global,
-                    }
-                } else if let Some(existing) = state.classes.get(runtime_name) {
-                    let local = env
-                        .new_local_ref(existing)
-                        .map_err(|e| map_local_jni_error(env, e));
-                    InsertOutcome::Existing {
-                        local,
-                        unused_local: cls,
-                        unused_global: global,
-                    }
-                } else {
-                    state.classes.insert(runtime_name.to_owned(), global);
-                    InsertOutcome::Inserted(cls)
-                }
+            if let Some(global) = state.classes.get(runtime_name) {
+                return env
+                    .new_local_ref(global)
+                    .map_err(|e| map_local_jni_error(env, e));
+            }
+            let Some(loader) = state.class_loader.as_ref() else {
+                return Err(BridgeError::Disconnected);
             };
+            env.new_local_ref(loader)
+                .map_err(|e| map_local_jni_error(env, e))?
+        };
 
-            match outcome {
-                InsertOutcome::Inserted(local_cls) => return Ok(local_cls),
+        let loaded = load_class(env, &local_loader, runtime_name);
+        env.delete_local_ref(local_loader);
+        let cls = loaded.map_err(|e| map_jvm_link_local_error(env, e))?;
+
+        let global = match env.new_global_ref(&cls) {
+            Ok(g) => g,
+            Err(e) => {
+                env.delete_local_ref(cls);
+                return Err(map_local_jni_error(env, e));
+            }
+        };
+
+        enum InsertOutcome<'local> {
+            Inserted(JClass<'local>),
+            Existing {
+                local: Result<JClass<'local>>,
+                unused_local: JClass<'local>,
+                unused_global: Global<JClass<'static>>,
+            },
+            Destroyed {
+                unused_local: JClass<'local>,
+                unused_global: Global<JClass<'static>>,
+            },
+        }
+
+        let outcome = {
+            let mut state = self.lock();
+            if state.destroyed {
+                InsertOutcome::Destroyed {
+                    unused_local: cls,
+                    unused_global: global,
+                }
+            } else if let Some(existing) = state.classes.get(runtime_name) {
+                let local = env
+                    .new_local_ref(existing)
+                    .map_err(|e| map_local_jni_error(env, e));
                 InsertOutcome::Existing {
                     local,
-                    unused_local,
-                    unused_global,
-                } => {
-                    // A racing thread inserted first; drop our extra local + global ref inside Env.
-                    env.delete_local_ref(unused_local);
-                    drop(unused_global);
-                    return local;
+                    unused_local: cls,
+                    unused_global: global,
                 }
-                InsertOutcome::Destroyed {
-                    unused_local,
-                    unused_global,
-                } => {
-                    env.delete_local_ref(unused_local);
-                    drop(unused_global);
-                    return Err(BridgeError::Disconnected);
-                }
-                InsertOutcome::Retry {
-                    unused_local,
-                    unused_global,
-                } => {
-                    // Cache was invalidated or rebound concurrently; discard and retry.
-                    env.delete_local_ref(unused_local);
-                    drop(unused_global);
-                }
+            } else {
+                state.classes.insert(runtime_name.to_owned(), global);
+                InsertOutcome::Inserted(cls)
+            }
+        };
+
+        match outcome {
+            InsertOutcome::Inserted(local_cls) => Ok(local_cls),
+            InsertOutcome::Existing {
+                local,
+                unused_local,
+                unused_global,
+            } => {
+                env.delete_local_ref(unused_local);
+                drop(unused_global);
+                local
+            }
+            InsertOutcome::Destroyed {
+                unused_local,
+                unused_global,
+            } => {
+                env.delete_local_ref(unused_local);
+                drop(unused_global);
+                Err(BridgeError::Disconnected)
             }
         }
     }
 
     /// Resolves, signature-checks, and caches a Java field by semantic identifier.
     /// Fails explicitly before any JNI call if `mc-mappings` does not match `expected`.
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) fn field(
         &self,
         env: &mut Env<'_>,
         symbol: &str,
         expected: ExpectedField,
-    ) -> Result<ResolvedField> {
+    ) -> Result<Arc<ResolvedField>> {
         self.resolve_field_inner(env, symbol, Some(expected))
-    }
-
-    /// Like [`Self::field`], returning `Ok(None)` when `symbol` is absent in this version.
-    #[allow(dead_code)] // Used by version-scoped operations and technical host tests.
-    pub(crate) fn try_field(
-        &self,
-        env: &mut Env<'_>,
-        symbol: &str,
-        expected: ExpectedField,
-    ) -> Result<Option<ResolvedField>> {
-        match resolve_field_mapping_opt(self.selection, symbol)? {
-            Some(member) => self
-                .resolve_field_from_mapping(env, symbol, member, Some(expected))
-                .map(Some),
-            None => Ok(None),
-        }
     }
 
     /// Resolves, signature-checks, and caches a Java method (or `<init>` constructor) by
     /// semantic identifier. Fails explicitly before any JNI call if `mc-mappings` does not
     /// match `expected`.
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) fn method(
         &self,
         env: &mut Env<'_>,
         symbol: &str,
         expected: ExpectedMethod<'_>,
-    ) -> Result<ResolvedMethod> {
+    ) -> Result<Arc<ResolvedMethod>> {
         self.resolve_method_inner(env, symbol, Some(expected))
-    }
-
-    /// Like [`Self::method`], returning `Ok(None)` when `symbol` is absent in this version.
-    #[allow(dead_code)] // Used by version-scoped operations and technical host tests.
-    pub(crate) fn try_method(
-        &self,
-        env: &mut Env<'_>,
-        symbol: &str,
-        expected: ExpectedMethod<'_>,
-    ) -> Result<Option<ResolvedMethod>> {
-        match resolve_method_mapping_opt(self.selection, symbol)? {
-            Some(member) => self
-                .resolve_method_from_mapping(env, symbol, member, Some(expected))
-                .map(Some),
-            None => Ok(None),
-        }
     }
 
     fn resolve_field_inner(
@@ -701,7 +539,7 @@ impl MemberCache {
         env: &mut Env<'_>,
         symbol: &str,
         expected: Option<ExpectedField>,
-    ) -> Result<ResolvedField> {
+    ) -> Result<Arc<ResolvedField>> {
         if let Some(cached) = self.cached_field(symbol)? {
             if let Some(exp) = expected {
                 validate_field_expectation(symbol, cached.is_static(), cached.ty, exp)?;
@@ -718,7 +556,7 @@ impl MemberCache {
         symbol: &str,
         member: ResolvedMember<'static>,
         expected: Option<ExpectedField>,
-    ) -> Result<ResolvedField> {
+    ) -> Result<Arc<ResolvedField>> {
         let parsed = RuntimeFieldSignature::from_str(&member.descriptor).map_err(|e| {
             BridgeError::Mapping {
                 symbol: symbol.to_owned(),
@@ -730,50 +568,37 @@ impl MemberCache {
             validate_field_expectation(symbol, member.is_static, ty, exp)?;
         }
 
-        loop {
-            let observed_gen = {
-                let state = self.lock();
-                if state.destroyed {
-                    return Err(BridgeError::Disconnected);
-                }
-                if let Some(existing) = state.fields.get(symbol) {
-                    return Ok(existing.clone());
-                }
-                state.generation
-            };
-
-            let owner_cls = self.class_by_runtime_name(env, member.owner)?;
-            let name = JNIString::new(member.runtime_name);
-            let handle_res = if member.is_static {
-                env.get_static_field_id(&owner_cls, &name, parsed.field_signature())
-                    .map(FieldHandle::Static)
-            } else {
-                env.get_field_id(&owner_cls, &name, parsed.field_signature())
-                    .map(FieldHandle::Instance)
-            };
-            env.delete_local_ref(owner_cls);
-            let handle = handle_res.map_err(|e| map_member_lookup_error(env, symbol, e))?;
-
-            let entry = ResolvedField {
-                owner_runtime: member.owner.to_owned(),
-                handle,
-                ty,
-                descriptor: member.descriptor.clone(),
-            };
-
-            let mut state = self.lock();
-            if state.destroyed {
-                return Err(BridgeError::Disconnected);
-            }
-            if state.generation != observed_gen {
-                continue;
-            }
-            return Ok(state
-                .fields
-                .entry(symbol.to_owned())
-                .or_insert(entry)
-                .clone());
+        if let Some(existing) = self.cached_field(symbol)? {
+            return Ok(existing);
         }
+
+        let owner_cls = self.class_by_runtime_name(env, member.owner)?;
+        let name = JNIString::new(member.runtime_name);
+        let handle_res = if member.is_static {
+            env.get_static_field_id(&owner_cls, &name, parsed.field_signature())
+                .map(FieldHandle::Static)
+        } else {
+            env.get_field_id(&owner_cls, &name, parsed.field_signature())
+                .map(FieldHandle::Instance)
+        };
+        env.delete_local_ref(owner_cls);
+        let handle = handle_res.map_err(|e| map_member_lookup_error(env, symbol, e))?;
+
+        let entry = Arc::new(ResolvedField {
+            owner_runtime: member.owner,
+            handle,
+            ty,
+        });
+
+        let mut state = self.lock();
+        if state.destroyed {
+            return Err(BridgeError::Disconnected);
+        }
+        Ok(state
+            .fields
+            .entry(symbol.to_owned())
+            .or_insert(entry)
+            .clone())
     }
 
     fn resolve_method_inner(
@@ -781,7 +606,7 @@ impl MemberCache {
         env: &mut Env<'_>,
         symbol: &str,
         expected: Option<ExpectedMethod<'_>>,
-    ) -> Result<ResolvedMethod> {
+    ) -> Result<Arc<ResolvedMethod>> {
         if let Some(cached) = self.cached_method(symbol)? {
             if let Some(exp) = expected {
                 validate_method_expectation(
@@ -804,7 +629,7 @@ impl MemberCache {
         symbol: &str,
         member: ResolvedMember<'static>,
         expected: Option<ExpectedMethod<'_>>,
-    ) -> Result<ResolvedMethod> {
+    ) -> Result<Arc<ResolvedMethod>> {
         let parsed = RuntimeMethodSignature::from_str(&member.descriptor).map_err(|e| {
             BridgeError::Mapping {
                 symbol: symbol.to_owned(),
@@ -816,92 +641,81 @@ impl MemberCache {
             validate_method_expectation(symbol, member.is_static, sig.args(), sig.ret(), exp)?;
         }
 
-        loop {
-            let observed_gen = {
-                let state = self.lock();
-                if state.destroyed {
-                    return Err(BridgeError::Disconnected);
-                }
-                if let Some(existing) = state.methods.get(symbol) {
-                    return Ok(existing.clone());
-                }
-                state.generation
-            };
-
-            let owner_cls = self.class_by_runtime_name(env, member.owner)?;
-            let name = JNIString::new(member.runtime_name);
-            let handle_res = if member.is_static {
-                env.get_static_method_id(&owner_cls, &name, parsed.method_signature())
-                    .map(MethodHandle::Static)
-            } else {
-                env.get_method_id(&owner_cls, &name, parsed.method_signature())
-                    .map(MethodHandle::Instance)
-            };
-            env.delete_local_ref(owner_cls);
-            let handle = handle_res.map_err(|e| map_member_lookup_error(env, symbol, e))?;
-
-            let entry = ResolvedMethod {
-                owner_runtime: member.owner.to_owned(),
-                handle,
-                args: sig.args().to_vec(),
-                ret: sig.ret(),
-                descriptor: member.descriptor.clone(),
-            };
-
-            let mut state = self.lock();
-            if state.destroyed {
-                return Err(BridgeError::Disconnected);
-            }
-            if state.generation != observed_gen {
-                continue;
-            }
-            return Ok(state
-                .methods
-                .entry(symbol.to_owned())
-                .or_insert(entry)
-                .clone());
+        if let Some(existing) = self.cached_method(symbol)? {
+            return Ok(existing);
         }
+
+        let owner_cls = self.class_by_runtime_name(env, member.owner)?;
+        let name = JNIString::new(member.runtime_name);
+        let handle_res = if member.is_static {
+            env.get_static_method_id(&owner_cls, &name, parsed.method_signature())
+                .map(MethodHandle::Static)
+        } else {
+            env.get_method_id(&owner_cls, &name, parsed.method_signature())
+                .map(MethodHandle::Instance)
+        };
+        env.delete_local_ref(owner_cls);
+        let handle = handle_res.map_err(|e| map_member_lookup_error(env, symbol, e))?;
+
+        let entry = Arc::new(ResolvedMethod {
+            owner_runtime: member.owner,
+            handle,
+            args: sig.args().to_vec(),
+            ret: sig.ret(),
+        });
+
+        let mut state = self.lock();
+        if state.destroyed {
+            return Err(BridgeError::Disconnected);
+        }
+        Ok(state
+            .methods
+            .entry(symbol.to_owned())
+            .or_insert(entry)
+            .clone())
     }
 
     /// Reads `minecraft.entity.fall_distance` (`float` in 1.21, `double` in 1.21.11) as `f64`.
-    #[allow(dead_code)] // Used by player snapshot operations and technical host tests.
     pub(crate) fn read_entity_fall_distance(
         &self,
         env: &mut Env<'_>,
         entity: &JObject<'_>,
     ) -> Result<f64> {
-        let (resolved, kind) = if let Some(cached) = self.cached_field(SYM_ENTITY_FALL_DISTANCE)? {
-            let kind = classify_fall_distance_parts(cached.is_static(), &cached.descriptor)?;
-            (cached, kind)
-        } else {
-            let member = resolve_field_mapping(self.selection, SYM_ENTITY_FALL_DISTANCE)?;
-            let kind = classify_fall_distance(&member)?;
-            let expected_ty = match kind {
-                FallDistanceType::Float => JavaType::Primitive(Primitive::Float),
-                FallDistanceType::Double => JavaType::Primitive(Primitive::Double),
-            };
-            let resolved = self.resolve_field_from_mapping(
-                env,
-                SYM_ENTITY_FALL_DISTANCE,
-                member,
-                Some(ExpectedField::instance(expected_ty)),
-            )?;
-            (resolved, kind)
+        let resolved = match self.cached_field(SYM_ENTITY_FALL_DISTANCE)? {
+            Some(cached) => cached,
+            None => {
+                let member = resolve_field_mapping(self.selection, SYM_ENTITY_FALL_DISTANCE)?;
+                let expected_ty = match classify_fall_distance(&member)? {
+                    FallDistanceType::Float => JavaType::Primitive(Primitive::Float),
+                    FallDistanceType::Double => JavaType::Primitive(Primitive::Double),
+                };
+                self.resolve_field_from_mapping(
+                    env,
+                    SYM_ENTITY_FALL_DISTANCE,
+                    member,
+                    Some(ExpectedField::instance(expected_ty)),
+                )?
+            }
         };
         let id = resolved.instance_id(SYM_ENTITY_FALL_DISTANCE)?;
         let val = unsafe { env.get_field_unchecked(entity, id, resolved.ty) }
             .map_err(|e| map_local_jni_error(env, e))?;
-        match kind {
-            FallDistanceType::Float => val
+        match resolved.ty {
+            JavaType::Primitive(Primitive::Float) => val
                 .f()
                 .map(f64::from)
                 .map_err(|e| map_local_jni_error(env, e)),
-            FallDistanceType::Double => val.d().map_err(|e| map_local_jni_error(env, e)),
+            JavaType::Primitive(Primitive::Double) => {
+                val.d().map_err(|e| map_local_jni_error(env, e))
+            }
+            _ => Err(signature_mismatch(
+                SYM_ENTITY_FALL_DISTANCE,
+                "expected float (F) or double (D) field descriptor",
+            )),
         }
     }
 
     /// Calls `minecraft.game_renderer.get_fov` (returns `double` in 1.21, `float` in 1.21.11) as `f32`.
-    #[allow(dead_code)] // Used by camera operations and technical host tests.
     pub(crate) fn call_game_renderer_get_fov(
         &self,
         env: &mut Env<'_>,
@@ -910,31 +724,27 @@ impl MemberCache {
         partial_tick: f32,
         use_fov_setting: bool,
     ) -> Result<f32> {
-        let (resolved, kind) =
-            if let Some(cached) = self.cached_method(SYM_GAME_RENDERER_GET_FOV)? {
-                let kind =
-                    classify_get_fov_parts(self.selection, cached.is_static(), &cached.descriptor)?;
-                (cached, kind)
-            } else {
+        const ARGS: [JavaType; 3] = [
+            JavaType::Object,
+            JavaType::Primitive(Primitive::Float),
+            JavaType::Primitive(Primitive::Boolean),
+        ];
+        let resolved = match self.cached_method(SYM_GAME_RENDERER_GET_FOV)? {
+            Some(cached) => cached,
+            None => {
                 let member = resolve_method_mapping(self.selection, SYM_GAME_RENDERER_GET_FOV)?;
-                let kind = classify_get_fov(self.selection, &member)?;
-                let ret_ty = match kind {
+                let ret_ty = match classify_get_fov(self.selection, &member)? {
                     FovReturnType::Double => ReturnType::Primitive(Primitive::Double),
                     FovReturnType::Float => ReturnType::Primitive(Primitive::Float),
                 };
-                const ARGS: [JavaType; 3] = [
-                    JavaType::Object,
-                    JavaType::Primitive(Primitive::Float),
-                    JavaType::Primitive(Primitive::Boolean),
-                ];
-                let resolved = self.resolve_method_from_mapping(
+                self.resolve_method_from_mapping(
                     env,
                     SYM_GAME_RENDERER_GET_FOV,
                     member,
                     Some(ExpectedMethod::instance(&ARGS, ret_ty)),
-                )?;
-                (resolved, kind)
-            };
+                )?
+            }
+        };
         let id = resolved.instance_id(SYM_GAME_RENDERER_GET_FOV)?;
         let raw_args = [
             JValue::Object(camera).as_jni(),
@@ -943,18 +753,23 @@ impl MemberCache {
         ];
         let val = unsafe { env.call_method_unchecked(game_renderer, id, resolved.ret, &raw_args) }
             .map_err(|e| map_local_jni_error(env, e))?;
-        match kind {
-            FovReturnType::Double => val
+        match resolved.ret {
+            ReturnType::Primitive(Primitive::Double) => val
                 .d()
                 .map(|d| d as f32)
                 .map_err(|e| map_local_jni_error(env, e)),
-            FovReturnType::Float => val.f().map_err(|e| map_local_jni_error(env, e)),
+            ReturnType::Primitive(Primitive::Float) => {
+                val.f().map_err(|e| map_local_jni_error(env, e))
+            }
+            _ => Err(signature_mismatch(
+                SYM_GAME_RENDERER_GET_FOV,
+                "expected (Camera, float, boolean) -> double|float method descriptor",
+            )),
         }
     }
 
     /// Calls `minecraft.item_cooldowns.get_cooldown_percent` (`(Item, float)` in 1.21,
     /// `(ItemStack, float)` in 1.21.11) starting from an `ItemStack` object.
-    #[allow(dead_code)] // Used by cooldown operations and technical host tests.
     pub(crate) fn call_item_cooldown_percent(
         &self,
         env: &mut Env<'_>,
@@ -962,27 +777,38 @@ impl MemberCache {
         item_stack: &JObject<'_>,
         partial_tick: f32,
     ) -> Result<f32> {
+        const ARGS: [JavaType; 2] = [JavaType::Object, JavaType::Primitive(Primitive::Float)];
         let ret_ty = ReturnType::Primitive(Primitive::Float);
-        let (resolved, arg_kind) = if let Some(cached) =
-            self.cached_method(SYM_ITEM_COOLDOWNS_GET_PERCENT)?
-        {
-            let kind = classify_cooldown_percent_parts(
-                self.selection,
-                cached.is_static(),
-                &cached.descriptor,
-            )?;
-            (cached, kind)
-        } else {
-            let member = resolve_method_mapping(self.selection, SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
-            let kind = classify_cooldown_percent(self.selection, &member)?;
-            const ARGS: [JavaType; 2] = [JavaType::Object, JavaType::Primitive(Primitive::Float)];
-            let resolved = self.resolve_method_from_mapping(
-                env,
-                SYM_ITEM_COOLDOWNS_GET_PERCENT,
-                member,
-                Some(ExpectedMethod::instance(&ARGS, ret_ty)),
-            )?;
-            (resolved, kind)
+        let cached = {
+            let state = self.lock();
+            if state.destroyed {
+                return Err(BridgeError::Disconnected);
+            }
+            state
+                .methods
+                .get(SYM_ITEM_COOLDOWNS_GET_PERCENT)
+                .cloned()
+                .zip(state.cooldown_arg)
+        };
+        let (resolved, arg_kind) = match cached {
+            Some(pair) => pair,
+            None => {
+                let member =
+                    resolve_method_mapping(self.selection, SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
+                let arg_kind = classify_cooldown_percent(self.selection, &member)?;
+                let resolved = self.resolve_method_from_mapping(
+                    env,
+                    SYM_ITEM_COOLDOWNS_GET_PERCENT,
+                    member,
+                    Some(ExpectedMethod::instance(&ARGS, ret_ty)),
+                )?;
+                let mut state = self.lock();
+                if state.destroyed {
+                    return Err(BridgeError::Disconnected);
+                }
+                state.cooldown_arg = Some(arg_kind);
+                (resolved, arg_kind)
+            }
         };
         let cooldown_id = resolved.instance_id(SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
 
@@ -1047,38 +873,41 @@ impl MemberCache {
         packet: &JObject<'_>,
         symbol: &str,
     ) -> Result<f32> {
-        let (resolved, kind) = if let Some(cached) = self.cached_method(symbol)? {
-            let kind =
-                classify_move_entity_rot_parts(symbol, cached.is_static(), &cached.descriptor)?;
-            (cached, kind)
-        } else {
-            let member = resolve_method_mapping(self.selection, symbol)?;
-            let kind = classify_move_entity_rot(symbol, &member)?;
-            let ret_ty = match kind {
-                MoveEntityRotType::Byte => ReturnType::Primitive(Primitive::Byte),
-                MoveEntityRotType::Float => ReturnType::Primitive(Primitive::Float),
-            };
-            let resolved = self.resolve_method_from_mapping(
-                env,
-                symbol,
-                member,
-                Some(ExpectedMethod::instance(&[], ret_ty)),
-            )?;
-            (resolved, kind)
+        let resolved = match self.cached_method(symbol)? {
+            Some(cached) => cached,
+            None => {
+                let member = resolve_method_mapping(self.selection, symbol)?;
+                let ret_ty = match classify_move_entity_rot(symbol, &member)? {
+                    MoveEntityRotType::Byte => ReturnType::Primitive(Primitive::Byte),
+                    MoveEntityRotType::Float => ReturnType::Primitive(Primitive::Float),
+                };
+                self.resolve_method_from_mapping(
+                    env,
+                    symbol,
+                    member,
+                    Some(ExpectedMethod::instance(&[], ret_ty)),
+                )?
+            }
         };
         let id = resolved.instance_id(symbol)?;
         let val = unsafe { env.call_method_unchecked(packet, id, resolved.ret, &[]) }
             .map_err(|e| map_local_jni_error(env, e))?;
-        match kind {
-            MoveEntityRotType::Byte => val
+        match resolved.ret {
+            ReturnType::Primitive(Primitive::Byte) => val
                 .b()
                 .map(unpack_packet_degrees)
                 .map_err(|e| map_local_jni_error(env, e)),
-            MoveEntityRotType::Float => val.f().map_err(|e| map_local_jni_error(env, e)),
+            ReturnType::Primitive(Primitive::Float) => {
+                val.f().map_err(|e| map_local_jni_error(env, e))
+            }
+            _ => Err(signature_mismatch(
+                symbol,
+                "expected () -> byte|float method descriptor",
+            )),
         }
     }
 
-    fn cached_field(&self, symbol: &str) -> Result<Option<ResolvedField>> {
+    fn cached_field(&self, symbol: &str) -> Result<Option<Arc<ResolvedField>>> {
         let state = self.lock();
         if state.destroyed {
             return Err(BridgeError::Disconnected);
@@ -1086,7 +915,7 @@ impl MemberCache {
         Ok(state.fields.get(symbol).cloned())
     }
 
-    fn cached_method(&self, symbol: &str) -> Result<Option<ResolvedMethod>> {
+    fn cached_method(&self, symbol: &str) -> Result<Option<Arc<ResolvedMethod>>> {
         let state = self.lock();
         if state.destroyed {
             return Err(BridgeError::Disconnected);
@@ -1110,42 +939,12 @@ fn resolve_class_mapping<'a>(selection: Selection<'a>, symbol: &str) -> Result<&
         })
 }
 
-fn resolve_class_mapping_opt<'a>(
-    selection: Selection<'a>,
-    symbol: &str,
-) -> Result<Option<&'a str>> {
-    let id = parse_class_id(symbol)?;
-    match selection.class(&id) {
-        Ok(c) => Ok(Some(c.runtime_name)),
-        Err(ResolveError::AbsentInVersion { .. }) => Ok(None),
-        Err(source) => Err(BridgeError::Mapping {
-            symbol: symbol.to_owned(),
-            source,
-        }),
-    }
-}
-
 fn resolve_field_mapping<'a>(selection: Selection<'a>, symbol: &str) -> Result<ResolvedMember<'a>> {
     let id = parse_field_id(symbol)?;
     selection.field(&id).map_err(|source| BridgeError::Mapping {
         symbol: symbol.to_owned(),
         source,
     })
-}
-
-fn resolve_field_mapping_opt<'a>(
-    selection: Selection<'a>,
-    symbol: &str,
-) -> Result<Option<ResolvedMember<'a>>> {
-    let id = parse_field_id(symbol)?;
-    match selection.field(&id) {
-        Ok(m) => Ok(Some(m)),
-        Err(ResolveError::AbsentInVersion { .. }) => Ok(None),
-        Err(source) => Err(BridgeError::Mapping {
-            symbol: symbol.to_owned(),
-            source,
-        }),
-    }
 }
 
 fn resolve_method_mapping<'a>(
@@ -1159,21 +958,6 @@ fn resolve_method_mapping<'a>(
             symbol: symbol.to_owned(),
             source,
         })
-}
-
-fn resolve_method_mapping_opt<'a>(
-    selection: Selection<'a>,
-    symbol: &str,
-) -> Result<Option<ResolvedMember<'a>>> {
-    let id = parse_method_id(symbol)?;
-    match selection.method(&id) {
-        Ok(m) => Ok(Some(m)),
-        Err(ResolveError::AbsentInVersion { .. }) => Ok(None),
-        Err(source) => Err(BridgeError::Mapping {
-            symbol: symbol.to_owned(),
-            source,
-        }),
-    }
 }
 
 fn parse_class_id(symbol: &str) -> Result<ClassId> {
@@ -1499,7 +1283,6 @@ mod tests {
                         selection.class(id),
                         Err(ResolveError::AbsentInVersion { .. })
                     ));
-                    assert_eq!(resolve_class_mapping_opt(selection, id.as_str()), Ok(None));
                     absent_scoped += 1;
                 }
             }
@@ -1520,7 +1303,6 @@ mod tests {
                         selection.field(id),
                         Err(ResolveError::AbsentInVersion { .. })
                     ));
-                    assert_eq!(resolve_field_mapping_opt(selection, id.as_str()), Ok(None));
                     absent_scoped += 1;
                 }
             }
@@ -1541,7 +1323,6 @@ mod tests {
                         selection.method(id),
                         Err(ResolveError::AbsentInVersion { .. })
                     ));
-                    assert_eq!(resolve_method_mapping_opt(selection, id.as_str()), Ok(None));
                     absent_scoped += 1;
                 }
             }
@@ -1632,21 +1413,21 @@ mod tests {
             }) if symbol == "minecraft.does_not_exist"
         ));
         assert!(matches!(
-            resolve_field_mapping_opt(sel121, "minecraft.client.does_not_exist"),
+            resolve_field_mapping(sel121, "minecraft.client.does_not_exist"),
             Err(BridgeError::Mapping {
                 source: ResolveError::UnknownSymbol(_),
                 ..
             })
         ));
         assert!(matches!(
-            resolve_method_mapping_opt(sel121, "minecraft.client.does_not_exist"),
+            resolve_method_mapping(sel121, "minecraft.client.does_not_exist"),
             Err(BridgeError::Mapping {
                 source: ResolveError::UnknownSymbol(_),
                 ..
             })
         ));
 
-        // Scoped symbol from 1.21.11 fails on required lookup in 1.21, succeeds as None on opt.
+        // Scoped symbol from 1.21.11 fails on lookup in 1.21.
         assert!(matches!(
             resolve_class_mapping(sel121, "minecraft.position_move_rotation"),
             Err(BridgeError::Mapping {
@@ -1654,10 +1435,6 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(
-            resolve_class_mapping_opt(sel121, "minecraft.position_move_rotation"),
-            Ok(None)
-        );
         assert!(matches!(
             resolve_method_mapping(sel121, "minecraft.set_entity_motion_packet.get_movement"),
             Err(BridgeError::Mapping {
@@ -1665,10 +1442,6 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(
-            resolve_method_mapping_opt(sel121, "minecraft.set_entity_motion_packet.get_movement"),
-            Ok(None)
-        );
 
         // Field & method expectation validation rejects wrong type, arity, return, or static flag.
         assert!(matches!(
