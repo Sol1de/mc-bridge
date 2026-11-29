@@ -363,7 +363,9 @@ fn registered_name(game: &mut Mapped<'_, '_>, holder: &JObject<'_>) -> Result<St
 
 fn tick_timing(scale: f32) -> Result<(f32, f32)> {
     let ms = BASE_MS_PER_TICK / scale;
-    let rate = BASE_TICK_RATE * scale;
+    // The slower of timer and level rate wins, so the timer alone slows the game; never
+    // lowering the level rate means a leftover rate cannot keep it slow after release.
+    let rate = BASE_TICK_RATE * scale.max(1.0);
     if scale <= 0.0 || !ms.is_finite() || !rate.is_finite() {
         return Err(BridgeError::invalid(
             "scale",
@@ -397,7 +399,7 @@ mod tests {
     #[test]
     fn tick_scale_converts_to_matching_timer_and_level_rates() {
         assert_eq!(tick_timing(2.0).unwrap(), (25.0, 40.0));
-        assert_eq!(tick_timing(0.5).unwrap(), (100.0, 10.0));
+        assert_eq!(tick_timing(0.5).unwrap(), (100.0, 20.0));
         for invalid in [
             0.0,
             -1.0,

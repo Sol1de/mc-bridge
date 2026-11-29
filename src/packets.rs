@@ -797,24 +797,79 @@ fn combine_decision(a: PacketDecision, b: PacketDecision) -> PacketDecision {
 }
 
 fn validate_mutation(orig: &PacketEvent, mutated: &PacketEvent) -> Result<()> {
+    // apply_mutation writes only the mutable parts; anything else would reach later
+    // subscribers but never the game. Floats compare bitwise so a NaN sent by the server and
+    // left alone by the callback still counts as unchanged.
+    let vec_bits = |v: &Vec3| [v.x, v.y, v.z].map(f64::to_bits);
+    let rot_bits = |r: &Rotation| [r.yaw, r.pitch].map(f32::to_bits);
     match (orig, mutated) {
-        (PacketEvent::EntityMotion { .. }, PacketEvent::EntityMotion { velocity, .. }) => {
-            if !velocity.x.is_finite() || !velocity.y.is_finite() || !velocity.z.is_finite() {
+        (
+            PacketEvent::EntityMotion {
+                entity_id: id,
+                velocity: orig_vel,
+            },
+            PacketEvent::EntityMotion {
+                entity_id,
+                velocity,
+            },
+        ) => {
+            if vec_bits(velocity) != vec_bits(orig_vel)
+                && (!velocity.x.is_finite() || !velocity.y.is_finite() || !velocity.z.is_finite())
+            {
                 return Err(BridgeError::InvalidArgument {
                     argument: "velocity",
                     reason: "must be finite",
                 });
             }
+            if entity_id != id {
+                return Err(BridgeError::invalid("entity_id", "is read-only"));
+            }
             Ok(())
         }
-        (PacketEvent::EntityPosition { .. }, PacketEvent::EntityPosition { .. }) => Ok(()),
         (
-            PacketEvent::MovePlayer { .. },
+            PacketEvent::EntityPosition {
+                entity_id: id,
+                position: pos,
+                rotation: rot,
+                on_ground: ground,
+                teleport: tp,
+            },
+            PacketEvent::EntityPosition {
+                entity_id,
+                position,
+                rotation,
+                on_ground,
+                teleport,
+            },
+        ) => {
+            if (id, vec_bits(pos), rot_bits(rot), ground, tp)
+                != (
+                    entity_id,
+                    vec_bits(position),
+                    rot_bits(rotation),
+                    on_ground,
+                    teleport,
+                )
+            {
+                return Err(BridgeError::invalid(
+                    "event",
+                    "entity position is read-only",
+                ));
+            }
+            Ok(())
+        }
+        (
+            PacketEvent::MovePlayer {
+                position: orig_pos,
+                rotation: orig_rot,
+                ..
+            },
             PacketEvent::MovePlayer {
                 position, rotation, ..
             },
         ) => {
             if let Some(pos) = position
+                && orig_pos.as_ref().map(vec_bits) != Some(vec_bits(pos))
                 && (!pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite())
             {
                 return Err(BridgeError::InvalidArgument {
@@ -823,12 +878,20 @@ fn validate_mutation(orig: &PacketEvent, mutated: &PacketEvent) -> Result<()> {
                 });
             }
             if let Some(rot) = rotation
+                && orig_rot.as_ref().map(rot_bits) != Some(rot_bits(rot))
                 && (!rot.yaw.is_finite() || !rot.pitch.is_finite())
             {
                 return Err(BridgeError::InvalidArgument {
                     argument: "rotation",
                     reason: "angles must be finite",
                 });
+            }
+            if orig_pos.is_some() != position.is_some() || orig_rot.is_some() != rotation.is_some()
+            {
+                return Err(BridgeError::invalid(
+                    "event",
+                    "absent parts must stay absent",
+                ));
             }
             Ok(())
         }
@@ -1261,6 +1324,104 @@ mod tests {
                 ..
             })
         ));
+
+        // Read-only and absent parts cannot change: the game would never see the edit.
+        assert!(matches!(
+            validate_mutation(
+                &orig_motion,
+                &PacketEvent::EntityMotion {
+                    entity_id: 2,
+                    velocity: Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0
+                    }
+                }
+            ),
+            Err(BridgeError::InvalidArgument {
+                argument: "entity_id",
+                ..
+            })
+        ));
+        let orig_position = PacketEvent::EntityPosition {
+            entity_id: 1,
+            position: Vec3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+            rotation: Rotation {
+                yaw: 0.0,
+                pitch: 0.0,
+            },
+            on_ground: true,
+            teleport: false,
+        };
+        assert!(validate_mutation(&orig_position, &orig_position).is_ok());
+        let mut moved = orig_position.clone();
+        if let PacketEvent::EntityPosition { position, .. } = &mut moved {
+            position.x = 0.0;
+        }
+        assert!(validate_mutation(&orig_position, &moved).is_err());
+        // A NaN from the server that no callback touched is not an edit.
+        let mut nan_position = orig_position.clone();
+        if let PacketEvent::EntityPosition { position, .. } = &mut nan_position {
+            position.y = f64::NAN;
+        }
+        assert!(validate_mutation(&nan_position, &nan_position.clone()).is_ok());
+        let nan_motion = PacketEvent::EntityMotion {
+            entity_id: 1,
+            velocity: Vec3 {
+                x: f64::NAN,
+                y: 0.0,
+                z: 0.0,
+            },
+        };
+        assert!(validate_mutation(&nan_motion, &nan_motion.clone()).is_ok());
+        let nan_move = PacketEvent::MovePlayer {
+            position: Some(Vec3 {
+                x: f64::NAN,
+                y: 0.0,
+                z: 0.0,
+            }),
+            rotation: Some(Rotation {
+                yaw: f32::NAN,
+                pitch: 0.0,
+            }),
+            on_ground: false,
+        };
+        assert!(validate_mutation(&nan_move, &nan_move.clone()).is_ok());
+        let no_rot = PacketEvent::MovePlayer {
+            position: None,
+            rotation: None,
+            on_ground: false,
+        };
+        assert!(
+            validate_mutation(
+                &no_rot,
+                &PacketEvent::MovePlayer {
+                    position: Some(Vec3 {
+                        x: 1.0,
+                        y: 2.0,
+                        z: 3.0
+                    }),
+                    rotation: None,
+                    on_ground: false
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mutation(
+                &no_rot,
+                &PacketEvent::MovePlayer {
+                    position: None,
+                    rotation: None,
+                    on_ground: true
+                }
+            )
+            .is_ok()
+        );
     }
 
     #[test]

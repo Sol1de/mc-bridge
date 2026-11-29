@@ -400,23 +400,16 @@ impl Session {
         {
             let current = std::thread::current().id();
             let deadline = Instant::now() + timeout;
+            let busy = |active: usize| BridgeError::Jvm {
+                message: format!("session busy ({active} active operation(s))"),
+            };
             let mut lifecycle = self.lock();
             while !lifecycle.active_threads.is_empty() {
                 if lifecycle.active_threads.contains(&current) {
-                    return Err(BridgeError::Jvm {
-                        message: format!(
-                            "session busy ({} active operation(s))",
-                            lifecycle.active_threads.len()
-                        ),
-                    });
+                    return Err(busy(lifecycle.active_threads.len()));
                 }
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(BridgeError::Jvm {
-                        message: format!(
-                            "session busy ({} active operation(s))",
-                            lifecycle.active_threads.len()
-                        ),
-                    });
+                    return Err(busy(lifecycle.active_threads.len()));
                 };
                 let (next, wait_result) = self
                     .lifecycle
@@ -425,12 +418,7 @@ impl Session {
                     .unwrap_or_else(|e| e.into_inner());
                 lifecycle = next;
                 if wait_result.timed_out() && !lifecycle.active_threads.is_empty() {
-                    return Err(BridgeError::Jvm {
-                        message: format!(
-                            "session busy ({} active operation(s))",
-                            lifecycle.active_threads.len()
-                        ),
-                    });
+                    return Err(busy(lifecycle.active_threads.len()));
                 }
             }
             guard.resources = std::mem::take(&mut lifecycle.resources);

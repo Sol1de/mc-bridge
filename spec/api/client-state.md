@@ -68,7 +68,9 @@ Game's attack miss cooldown in ticks.
 
 Client tick speed relative to vanilla (`1.0` = vanilla). The setter writes the client timer's
 `msPerTick` **and** the client level's tick rate, since the timer uses the larger of the two
-(`Math.max`, checked by disassembly); re-applied when the level or the server's ticking state
+(`Math.max`, checked by disassembly). The level rate is never set below vanilla 20 tps, so a
+slower scale uses the timer alone and no leftover level rate keeps the game slow after the hook is
+released; re-applied when the level or the server's ticking state
 changes while a session with the tick-scale hook is connected.
 
 - **Out of world:** scale kept on the title screen

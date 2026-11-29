@@ -202,6 +202,9 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkTiming(
         assert_eq!(title_session.camera().unwrap(), None);
         title_session.set_tick_scale(2.0).unwrap();
         assert_eq!(advance(0), 40.0);
+        // Slowing never lowers the level rate, so nothing keeps the game slow after release.
+        title_session.set_tick_scale(0.5).unwrap();
+        assert_eq!(advance(0), 20.0);
         title_session.disconnect().unwrap();
         connection.close().unwrap();
     })
