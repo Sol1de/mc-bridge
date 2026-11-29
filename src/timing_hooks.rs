@@ -225,8 +225,11 @@ impl TimingHooks {
                 let done = match backend
                     .with_env(|env| {
                         Ok((|| {
-                            let state_class =
-                                bootstrap_class(env, STATE, include_bytes!("McBridgeTiming.class"))?;
+                            let state_class = bootstrap_class(
+                                env,
+                                STATE,
+                                include_bytes!("McBridgeTiming.class"),
+                            )?;
                             let owner = hook.owner(env, members)?;
                             let state = state_for(env, &state_class, &owner, c"get")?;
                             if owners(env, &state)? > 1 {
