@@ -378,11 +378,12 @@ fn tick_timing(scale: f32) -> Result<(f32, f32)> {
 fn chat_payload(message: &str) -> Result<(&'static str, usize)> {
     if message.is_empty()
         || message.encode_utf16().count() > 256
-        || message.chars().any(char::is_control)
+        // Vanilla servers disconnect the player for these characters (StringUtil.isAllowedChatCharacter).
+        || message.chars().any(|c| c < ' ' || c == '\u{7f}' || c == '§')
     {
         return Err(BridgeError::invalid(
             "message",
-            "must contain 1 to 256 UTF-16 units without control characters",
+            "must contain 1 to 256 UTF-16 units without control characters or §",
         ));
     }
     match message.strip_prefix('/') {
@@ -424,7 +425,8 @@ mod tests {
         );
         assert!(chat_payload(&"😀".repeat(128)).is_ok());
         assert!(chat_payload(&"😀".repeat(129)).is_err());
-        for invalid in ["", "/", "hi\n"] {
+        assert!(chat_payload("caf\u{e9} \u{85}").is_ok());
+        for invalid in ["", "/", "hi\n", "\u{7f}", "§aHi", "/say §c"] {
             assert!(chat_payload(invalid).is_err());
         }
     }

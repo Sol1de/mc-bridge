@@ -93,7 +93,8 @@ Sensitivity, FOV and gamma; `set_gamma` writes the option's value without range 
 Sends a chat message, or a command when it starts with `/`.
 
 - **Out of world:** `None`
-- **Criteria:** empty, over 256 characters or containing control characters → `InvalidArgument`
+- **Criteria:** empty, over 256 characters, or containing a character vanilla servers disconnect
+  for (below U+0020, U+007F or `§`) → `InvalidArgument`
 - **Symbols:** `client_packet_listener.send_chat`, `client_packet_listener.send_command`
 
 ## Tests
