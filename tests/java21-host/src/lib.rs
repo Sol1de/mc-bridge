@@ -2,60 +2,28 @@
 //! and internal classloader/exception handling on a real JVM under `-Xcheck:jni`.
 use jni::{jni_sig, jni_str, objects::JString};
 use mc_bridge::{
-    Bridge, BridgeError as PublicBridgeError, Environment as PublicEnvironment, Launcher, Loader,
-    SessionState,
+    Bridge as PublicBridge, BridgeError as PublicBridgeError, Environment as PublicEnvironment,
+    Launcher, Loader, SessionState as PublicSessionState,
 };
 
 // Compile internal modules unchanged (same pattern as jvm-link's technical host) so we can
 // verify `Session::with_env`, `Session::with_loaded_class`, and `describe_throwable` without
 // exposing JNI or obfuscated names in mc-bridge's public API.
-#[allow(dead_code)]
-#[path = "../../../src/bytecode.rs"]
-mod bytecode;
-#[allow(dead_code)]
-#[path = "../../../src/client_state.rs"]
-mod client_state;
-#[allow(dead_code)]
-#[path = "../../../src/dispatch.rs"]
-mod dispatch;
-#[path = "../../../src/environment.rs"]
-mod environment;
+#[allow(dead_code, unused_imports)]
+#[path = "../../../src/api/mod.rs"]
+mod api;
 #[allow(dead_code)]
 #[path = "../../../src/error.rs"]
 mod error;
 #[allow(dead_code)]
-#[path = "../../../src/hooks.rs"]
-mod hooks;
-#[allow(dead_code)]
-#[path = "../../../src/input.rs"]
-mod input;
-#[allow(dead_code)]
-#[path = "../../../src/mapped.rs"]
-mod mapped;
-#[path = "../../../src/members.rs"]
-mod members;
-#[allow(dead_code)]
-#[path = "../../../src/packets.rs"]
-mod packets;
-#[allow(dead_code)]
-#[path = "../../../src/player.rs"]
-mod player;
-#[allow(dead_code)]
-#[path = "../../../src/session.rs"]
-mod session;
-#[allow(dead_code)]
-#[path = "../../../src/timing_hooks.rs"]
-mod timing_hooks;
-#[allow(dead_code)]
-#[path = "../../../src/world.rs"]
-mod world;
+#[path = "../../../src/runtime/mod.rs"]
+mod runtime;
 
-use environment::Environment;
+#[allow(unused_imports)]
+use api::prelude::*;
+#[allow(unused_imports)]
 use error::{BridgeError, Result};
-use input::Key;
-use player::{EntitySnapshot, GameMode, Rotation, Vec3};
-use session::Session;
-use world::EntityHandle;
+use runtime::{backend::Backend, hooks::bytecode, jni::members, probe};
 
 mod actions_fixture;
 mod hook_proof;
@@ -112,14 +80,14 @@ fn exercise_detected_environment(
     };
 
     // 1. Public API connect, environment inspection, and clean disconnect.
-    let pub_session = unsafe { Bridge::connect() }.expect("public Bridge::connect");
+    let pub_session = unsafe { PublicBridge::connect() }.expect("public Bridge::connect");
     assert_eq!(pub_session.environment(), &expected);
-    assert_eq!(pub_session.state(), SessionState::Connected);
+    assert_eq!(pub_session.state(), PublicSessionState::Connected);
     pub_session.disconnect().expect("public disconnect");
 
     // 2. Internal session: verify discovered game classloader loads both minecraft.client and
     // another game class from this thread (works for both Java and unattached native threads).
-    let internal = unsafe { session::Bridge::connect() }.expect("internal Bridge::connect");
+    let internal = unsafe { Bridge::connect() }.expect("internal Bridge::connect");
     assert_eq!(internal.environment().minecraft_version, expected_version);
     assert_eq!(internal.environment().launcher, expected_launcher);
     assert_eq!(internal.environment().loader, expected_loader);
@@ -133,12 +101,12 @@ fn exercise_detected_environment(
             let client_name = client_cls
                 .get_name(env)
                 .and_then(|n| n.try_to_string(env))
-                .map_err(|e| environment::map_local_jni_error(env, e))?;
+                .map_err(|e| probe::map_local_jni_error(env, e))?;
             let extra_cls = members.class_by_runtime_name(env, extra_game_class)?;
             let extra_name = extra_cls
                 .get_name(env)
                 .and_then(|n| n.try_to_string(env))
-                .map_err(|e| environment::map_local_jni_error(env, e))?;
+                .map_err(|e| probe::map_local_jni_error(env, e))?;
             Ok((client_name, extra_name))
         })
         .expect("load game classes via game classloader");
@@ -190,7 +158,7 @@ fn exercise_unsupported_environment(
     expected_reason_substr: &str,
     forbidden_reason_substr: &str,
 ) {
-    let err = unsafe { Bridge::connect() }.expect_err("unsupported environment must fail");
+    let err = unsafe { PublicBridge::connect() }.expect_err("unsupported environment must fail");
     match err {
         PublicBridgeError::UnsupportedEnvironment { detected, reason } => {
             if expect_detected {
@@ -274,37 +242,37 @@ pub unsafe extern "system" fn Java_SessionHost_checkSessionLifecycle(
 ) -> jni::sys::jboolean {
     let passed = std::panic::catch_unwind(|| {
         // 1. Connect on the Java thread, verify state, disconnect idempotently.
-        let first = unsafe { Bridge::connect() }.expect("connect on Java thread");
-        assert_eq!(first.state(), SessionState::Connected);
+        let first = unsafe { PublicBridge::connect() }.expect("connect on Java thread");
+        assert_eq!(first.state(), PublicSessionState::Connected);
         assert!(first.is_connected());
         first.disconnect().expect("first disconnect");
-        assert_eq!(first.state(), SessionState::Disconnected);
+        assert_eq!(first.state(), PublicSessionState::Disconnected);
         assert!(!first.is_connected());
         first.disconnect().expect("idempotent disconnect");
 
         // 2. Explicit reconnection on the Java thread; old session stays disconnected.
-        let second = unsafe { Bridge::connect() }.expect("explicit reconnect");
-        assert_eq!(second.state(), SessionState::Connected);
-        assert_eq!(first.state(), SessionState::Disconnected);
+        let second = unsafe { PublicBridge::connect() }.expect("explicit reconnect");
+        assert_eq!(second.state(), PublicSessionState::Connected);
+        assert_eq!(first.state(), PublicSessionState::Disconnected);
         second.disconnect().expect("second disconnect");
 
         // 3. Explicit connect & disconnect from an unattached native Rust thread.
         std::thread::spawn(|| {
-            let native = unsafe { Bridge::connect() }.expect("connect on native thread");
-            assert_eq!(native.state(), SessionState::Connected);
+            let native = unsafe { PublicBridge::connect() }.expect("connect on native thread");
+            assert_eq!(native.state(), PublicSessionState::Connected);
             native.disconnect().expect("disconnect on native thread");
-            assert_eq!(native.state(), SessionState::Disconnected);
+            assert_eq!(native.state(), PublicSessionState::Disconnected);
         })
         .join()
         .expect("native thread panicked");
 
         // 4. Dropping a connected session without disconnect cleans up without harming the JVM.
         {
-            let _dropped = unsafe { Bridge::connect() }.expect("connect before drop");
+            let _dropped = unsafe { PublicBridge::connect() }.expect("connect before drop");
         }
         std::thread::spawn(|| {
             let _dropped =
-                unsafe { Bridge::connect() }.expect("connect on native thread before drop");
+                unsafe { PublicBridge::connect() }.expect("connect on native thread before drop");
         })
         .join()
         .expect("native thread drop panicked");
@@ -321,11 +289,12 @@ pub unsafe extern "system" fn Java_SessionHost_checkRejectedConnect(
     _: jni::sys::jclass,
 ) -> jni::sys::jboolean {
     let passed = std::panic::catch_unwind(|| {
-        let err = unsafe { Bridge::connect() }.expect_err("unsupported Java version must fail");
+        let err =
+            unsafe { PublicBridge::connect() }.expect_err("unsupported Java version must fail");
         assert!(matches!(err, PublicBridgeError::Jvm { .. }));
 
         std::thread::spawn(|| {
-            let err = unsafe { Bridge::connect() }
+            let err = unsafe { PublicBridge::connect() }
                 .expect_err("unsupported Java version on native thread must fail");
             assert!(matches!(err, PublicBridgeError::Jvm { .. }));
         })
@@ -410,8 +379,8 @@ pub unsafe extern "system" fn Java_SessionHost_checkConnectionFailedCleanup(
             })
             .expect("override java.specification.version");
 
-        let err =
-            unsafe { Bridge::connect() }.expect_err("connect must fail with ConnectionFailed");
+        let err = unsafe { PublicBridge::connect() }
+            .expect_err("connect must fail with ConnectionFailed");
         match err {
             PublicBridgeError::Jvm { message } => {
                 assert!(message.contains("connect failed"), "{message}");
@@ -432,7 +401,7 @@ pub unsafe extern "system" fn Java_SessionHost_checkConnectionFailedCleanup(
 }
 
 fn exercise_java_exception_conversion() {
-    let session = unsafe { session::Bridge::connect() }.expect("internal connect");
+    let session = unsafe { Bridge::connect() }.expect("internal connect");
     assert!(session.is_connected());
 
     // Exception with a non-null message.
@@ -499,22 +468,22 @@ fn exercise_java_exception_conversion() {
     let rejected = session
         .with_members(|env, _| {
             let name = c"java/lang/McBridgeTiming";
-            let bytes = include_bytes!("../../../src/McBridgeTiming.class");
+            let bytes = runtime::assets::MC_BRIDGE_TIMING;
             let class = bytecode::bootstrap_class(env, name, bytes)?;
-            let field = environment::jstr(c"build");
-            let sig = environment::fsig("Ljava/lang/String;");
+            let field = probe::jstr(c"build");
+            let sig = probe::fsig("Ljava/lang/String;");
             let current = env
                 .get_static_field(&class, field, sig.field_signature())
                 .and_then(|value| value.l())
-                .map_err(|error| environment::map_local_jni_error(env, error))?;
+                .map_err(|error| probe::map_local_jni_error(env, error))?;
             env.new_string("stale")
                 .and_then(|stale| {
                     env.set_static_field(&class, field, sig.field_signature(), (&stale).into())
                 })
-                .map_err(|error| environment::map_local_jni_error(env, error))?;
+                .map_err(|error| probe::map_local_jni_error(env, error))?;
             let rejected = bytecode::bootstrap_class(env, name, bytes).err();
             env.set_static_field(&class, field, sig.field_signature(), (&current).into())
-                .map_err(|error| environment::map_local_jni_error(env, error))?;
+                .map_err(|error| probe::map_local_jni_error(env, error))?;
             bytecode::bootstrap_class(env, name, bytes)?;
             // A loaded class without the field, like a helper from a build before the check.
             let no_field = bytecode::bootstrap_class(env, c"java/lang/Object", &[]).err();
@@ -566,27 +535,26 @@ fn exercise_partial_init_cleanup() {
     let released = Arc::new(AtomicBool::new(false));
     let released_flag = released.clone();
 
-    let err =
-        session::Session::initialize(session::Backend::Jvm(connection), |backend, resources| {
-            let mut global = Some(backend.with_env(|env| {
-                let local = env.new_string("partial-init-resource")?;
-                Ok(env.new_global_ref(&local)?)
-            })?);
-            resources.push(move |backend| {
-                // Release the global inside a jvm-link scope so native threads do not attach via jni.
-                backend.with_env(|_| {
-                    drop(global.take());
-                    Ok(())
-                })?;
-                released_flag.store(true, Ordering::SeqCst);
+    let err = Session::initialize(Backend::Jvm(connection), |backend, resources| {
+        let mut global = Some(backend.with_env(|env| {
+            let local = env.new_string("partial-init-resource")?;
+            Ok(env.new_global_ref(&local)?)
+        })?);
+        resources.push(move |backend| {
+            // Release the global inside a jvm-link scope so native threads do not attach via jni.
+            backend.with_env(|_| {
+                drop(global.take());
                 Ok(())
-            });
-            Err(BridgeError::Java {
-                class: "java.lang.ClassNotFoundException".to_owned(),
-                message: Some("simulated partial init failure".to_owned()),
-            })
+            })?;
+            released_flag.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        Err(BridgeError::Java {
+            class: "java.lang.ClassNotFoundException".to_owned(),
+            message: Some("simulated partial init failure".to_owned()),
         })
-        .expect_err("partial init must fail");
+    })
+    .expect_err("partial init must fail");
 
     assert!(matches!(
         err,
@@ -615,7 +583,7 @@ pub unsafe extern "system" fn Java_SessionHost_checkPartialInitCleanup(
 }
 
 fn exercise_busy_disconnect() {
-    let session = unsafe { session::Bridge::connect() }.expect("connect for busy test");
+    let session = unsafe { Bridge::connect() }.expect("connect for busy test");
 
     session
         .with_env(|env| {
@@ -624,7 +592,7 @@ fn exercise_busy_disconnect() {
                 .disconnect()
                 .expect_err("disconnect inside active with_env must be busy");
             assert!(matches!(err, BridgeError::Jvm { .. }));
-            assert_eq!(session.state(), session::SessionState::Disconnecting);
+            assert_eq!(session.state(), SessionState::Disconnecting);
             assert!(!session.is_connected());
             // New operations are rejected immediately while Disconnecting.
             assert!(matches!(
@@ -640,7 +608,7 @@ fn exercise_busy_disconnect() {
 
     // Retrying disconnect after the active scope exits succeeds.
     session.disconnect().expect("retry disconnect after scope");
-    assert_eq!(session.state(), session::SessionState::Disconnected);
+    assert_eq!(session.state(), SessionState::Disconnected);
     assert!(matches!(
         session.with_env(|_| Ok(())),
         Err(BridgeError::Disconnected)
@@ -679,8 +647,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
         // 1. In-flight task blocks Render thread, second task is queued, disconnect_with_timeout
         //    cancels the queued task with Cancelled, times out in Disconnecting (no unload),
         //    then retries cleanly once the in-flight task finishes and stale GameTask runs safely.
-        let session =
-            Arc::new(unsafe { session::Bridge::connect() }.expect("connect disconnect 1"));
+        let session = Arc::new(unsafe { Bridge::connect() }.expect("connect disconnect 1"));
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
 
@@ -706,7 +673,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
             .disconnect_with_timeout(Duration::from_millis(50))
             .expect_err("disconnect must report busy while in-flight task is still running");
         assert!(matches!(err, BridgeError::Jvm { .. }));
-        assert_eq!(session.state(), session::SessionState::Disconnecting);
+        assert_eq!(session.state(), SessionState::Disconnecting);
         assert!(matches!(
             session.run_on_game_thread(|| 1),
             Err(BridgeError::Disconnected)
@@ -721,12 +688,12 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
 
         // Retry disconnect now that the in-flight operation exited; stale GameTask is disabled.
         session.disconnect().expect("retry disconnect");
-        assert_eq!(session.state(), session::SessionState::Disconnected);
+        assert_eq!(session.state(), SessionState::Disconnected);
         session.disconnect().expect("idempotent disconnect");
 
         // 1b. A task the blocked Render thread never starts times out with GameThreadUnavailable
         //     and does not run once the thread frees up.
-        let timed = Arc::new(unsafe { session::Bridge::connect() }.expect("connect timeout"));
+        let timed = Arc::new(unsafe { Bridge::connect() }.expect("connect timeout"));
         let entered_t = Arc::new(Barrier::new(2));
         let release_t = Arc::new(Barrier::new(2));
         let (s_t, b_entered_t, b_release_t) = (timed.clone(), entered_t.clone(), release_t.clone());
@@ -751,8 +718,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
         timed.disconnect().expect("disconnect after timeout");
 
         // 2. Normal disconnect drains a short in-flight task to completion.
-        let session2 =
-            Arc::new(unsafe { session::Bridge::connect() }.expect("connect disconnect 2"));
+        let session2 = Arc::new(unsafe { Bridge::connect() }.expect("connect disconnect 2"));
         let entered2 = Arc::new(Barrier::new(2));
         let s3 = session2.clone();
         let b_entered2 = entered2.clone();
@@ -768,12 +734,12 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
             .disconnect()
             .expect("disconnect drains in-flight op");
         assert_eq!(draining.join().expect("draining worker panicked"), Ok(99));
-        assert_eq!(session2.state(), session::SessionState::Disconnected);
+        assert_eq!(session2.state(), SessionState::Disconnected);
 
         // 3. Explicit reconnection via public API works cleanly and old session stays disconnected.
-        let reconnected = unsafe { Bridge::connect() }.expect("public reconnect");
+        let reconnected = unsafe { PublicBridge::connect() }.expect("public reconnect");
         assert_eq!(reconnected.run_on_game_thread(|| 7_i32).unwrap(), 7);
-        assert_eq!(session2.state(), session::SessionState::Disconnected);
+        assert_eq!(session2.state(), SessionState::Disconnected);
         reconnected.disconnect().expect("public disconnect");
         reconnected
             .disconnect()
@@ -799,7 +765,7 @@ fn exercise_member_resolution_121() {
     use members::{ExpectedField, ExpectedMethod};
     use std::sync::Arc;
 
-    let session = Arc::new(unsafe { session::Bridge::connect() }.expect("connect 1.21 fixture"));
+    let session = Arc::new(unsafe { Bridge::connect() }.expect("connect 1.21 fixture"));
     assert_eq!(session.environment().minecraft_version, "1.21");
 
     session
@@ -1108,7 +1074,7 @@ fn exercise_member_resolution_121() {
                     &[],
                 )
             }
-            .map_err(|e| environment::map_local_jni_error(env, e))
+            .map_err(|e| probe::map_local_jni_error(env, e))
             .expect_err("throwing method must convert to BridgeError::Java");
             assert_eq!(
                 thrown,
@@ -1186,7 +1152,7 @@ fn exercise_member_resolution_12111() {
     use jni::signature::{JavaType, Primitive, ReturnType};
     use members::{ExpectedField, ExpectedMethod};
 
-    let session = unsafe { session::Bridge::connect() }.expect("connect 1.21.11 fixture");
+    let session = unsafe { Bridge::connect() }.expect("connect 1.21.11 fixture");
     assert_eq!(session.environment().minecraft_version, "1.21.11");
 
     session
@@ -1317,7 +1283,7 @@ fn exercise_signature_mismatch_and_absent() {
     use jni::signature::{JavaType, Primitive, ReturnType};
     use members::{ExpectedField, ExpectedMethod};
 
-    let session = unsafe { session::Bridge::connect() }.expect("connect mismatch fixture");
+    let session = unsafe { Bridge::connect() }.expect("connect mismatch fixture");
     session
         .with_members(|env, m| {
             // 1. Caller expectation mismatch fails BEFORE JNI (even for an unloaded class).
@@ -1423,7 +1389,7 @@ pub unsafe extern "system" fn Java_SessionHost_checkSignatureMismatchAndAbsent(
     passed.is_ok()
 }
 
-fn read_entity_id_in_session(session: &session::Session) -> i32 {
+fn read_entity_id_in_session(session: &Session) -> i32 {
     use jni::signature::{Primitive, ReturnType};
     use members::ExpectedMethod;
     session
@@ -1454,7 +1420,7 @@ fn read_entity_id_in_session(session: &session::Session) -> i32 {
 }
 
 fn exercise_session_cache_on_active_loader(expected_id: i32) {
-    let session = unsafe { session::Bridge::connect() }.expect("connect session switch fixture");
+    let session = unsafe { Bridge::connect() }.expect("connect session switch fixture");
     assert_eq!(read_entity_id_in_session(&session), expected_id);
     assert_eq!(
         session.with_members(|_, m| Ok(m.stats())).unwrap(),
@@ -1469,7 +1435,7 @@ fn exercise_session_cache_on_active_loader(expected_id: i32) {
 
     // Dropping a session with populated cached JClass globals cleans up without harming the JVM.
     {
-        let dropped = unsafe { session::Bridge::connect() }.expect("connect before drop");
+        let dropped = unsafe { Bridge::connect() }.expect("connect before drop");
         assert_eq!(read_entity_id_in_session(&dropped), expected_id);
         assert_eq!(
             dropped.with_members(|_, m| Ok(m.stats())).unwrap(),

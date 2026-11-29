@@ -1,8 +1,10 @@
 use crate::{
     BridgeError, Result, Rotation, Session, Vec3,
-    environment::{fsig, jstr, map_local_jni_error, msig},
-    mapped::Mapped,
-    timing_hooks::{BASE_MS_PER_TICK, BASE_TICK_RATE, MS_PER_TICK, TimingHook},
+    runtime::{
+        hooks::timing::{BASE_MS_PER_TICK, BASE_TICK_RATE, MS_PER_TICK, TimingHook},
+        jni::mapped::Mapped,
+        probe::{fsig, jstr, map_local_jni_error, msig},
+    },
 };
 use jvm_link::jni::{
     objects::{JObject, JValue},

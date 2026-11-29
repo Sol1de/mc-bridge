@@ -1,15 +1,20 @@
-use crate::dispatch::Dispatcher;
-use crate::hooks::SessionHooks;
-use crate::mapped::Mapped;
-use crate::packets::{SessionPackets, release_all_on_disconnect};
-use crate::timing_hooks::TimingHooks;
-use crate::world::WorldCache;
-use crate::{BridgeError, Environment, Result, environment, members::MemberCache};
-use jvm_link::jni::{self, Env, objects::JObject};
+use crate::{
+    BridgeError, Environment, Result,
+    runtime::{
+        backend::{Backend, InitResources, map_jvm_error},
+        dispatch::Dispatcher,
+        hooks::{registry::SessionHooks, timing::TimingHooks},
+        jni::{mapped::Mapped, members::MemberCache},
+        lifecycle::{InitGuard, LifecycleControl, OperationGuard, SessionContext},
+        packets::state::{SessionPackets, release_all_on_disconnect},
+        probe,
+        world_cache::WorldCache,
+    },
+};
+use jvm_link::jni::{Env, objects::JObject};
 use std::{
-    sync::{Arc, Condvar, Mutex, MutexGuard},
-    thread::ThreadId,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -73,56 +78,9 @@ impl Bridge {
         };
 
         Session::initialize(Backend::Jvm(connection), |backend, resources| {
-            let detected = backend.with_env(|env| Ok(environment::detect_and_prove(env)))??;
+            let detected = backend.with_env(|env| Ok(probe::detect_and_prove(env)))??;
             Ok(SessionContext::from_detected(detected, resources))
         })
-    }
-}
-
-type ResourceCleanup = Box<dyn FnMut(&Backend) -> Result<()> + Send>;
-
-pub(crate) struct SessionContext {
-    environment: Environment,
-    members: Option<Arc<MemberCache>>,
-}
-
-impl SessionContext {
-    fn from_detected(
-        detected: environment::DetectedSession,
-        resources: &mut InitResources,
-    ) -> Self {
-        let members = Arc::new(MemberCache::new(
-            detected.selection,
-            detected.game_class_loader,
-        ));
-        let members_for_cleanup = members.clone();
-        resources.push(move |backend| {
-            if members_for_cleanup.is_destroyed() {
-                return Ok(());
-            }
-            // Drop cached JClass and ClassLoader Globals inside a jvm-link scope so native
-            // threads never trigger a parallel JNI attach.
-            backend.with_env(|env| {
-                members_for_cleanup.destroy_in_env(env);
-                Ok(())
-            })
-        });
-        Self {
-            environment: detected.environment,
-            members: Some(members),
-        }
-    }
-
-    #[cfg(test)]
-    fn fake() -> Self {
-        Self {
-            environment: Environment {
-                minecraft_version: "1.21".to_owned(),
-                launcher: mc_mappings::Launcher::Standard,
-                loader: mc_mappings::Loader::None,
-            },
-            members: None,
-        }
     }
 }
 
@@ -137,75 +95,6 @@ pub struct Session {
     pub(crate) packets: Arc<SessionPackets>,
     // Last field so `jvm_link::Connection` drops after every field holding JNI refs.
     pub(crate) backend: Arc<Backend>,
-}
-
-pub(crate) struct LifecycleControl {
-    lifecycle: Mutex<Lifecycle>,
-    drained: Condvar,
-}
-
-impl LifecycleControl {
-    fn new(resources: InitResources) -> Arc<Self> {
-        Arc::new(Self {
-            lifecycle: Mutex::new(Lifecycle {
-                state: SessionState::Connected,
-                active_threads: Vec::new(),
-                disconnecting: false,
-                resources,
-            }),
-            drained: Condvar::new(),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fake_for_tests() -> Self {
-        Self {
-            lifecycle: Mutex::new(Lifecycle {
-                state: SessionState::Connected,
-                active_threads: Vec::new(),
-                disconnecting: false,
-                resources: InitResources::default(),
-            }),
-            drained: Condvar::new(),
-        }
-    }
-
-    pub(crate) fn admit(self: &Arc<Self>) -> Result<OperationGuard> {
-        let mut lifecycle = self.lock();
-        if lifecycle.state != SessionState::Connected {
-            return Err(BridgeError::Disconnected);
-        }
-        let thread = std::thread::current().id();
-        lifecycle.active_threads.push(thread);
-        Ok(OperationGuard(self.clone(), thread))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Lifecycle> {
-        self.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-struct Lifecycle {
-    state: SessionState,
-    active_threads: Vec<ThreadId>,
-    disconnecting: bool,
-    /// Session-owned cleanup hooks released in reverse acquisition order before `close()`.
-    resources: InitResources,
-}
-
-struct InitGuard<'a> {
-    backend: &'a Backend,
-    resources: InitResources,
-    armed: bool,
-}
-
-impl Drop for InitGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.resources.release_best_effort(self.backend);
-            self.backend.close_on_drop();
-        }
-    }
 }
 
 impl Session {
@@ -315,7 +204,7 @@ impl Session {
             let uuid = game.call_object(&user, "minecraft.user.get_profile_id")?;
             Ok(UserInfo {
                 name: game.string(name)?,
-                uuid: crate::player::read_uuid(&mut game, &uuid)?,
+                uuid: crate::api::player::read_uuid(&mut game, &uuid)?,
             })
         })
     }
@@ -332,7 +221,7 @@ impl Session {
 
     /// Current lifecycle state of this session.
     pub fn state(&self) -> SessionState {
-        self.lock().state
+        self.lifecycle.state()
     }
 
     /// Returns `true` only while the session is [`SessionState::Connected`].
@@ -387,53 +276,14 @@ impl Session {
     }
 
     pub(crate) fn disconnect_with_timeout(&self, timeout: Duration) -> Result<()> {
-        let mut guard = {
-            let mut lifecycle = self.lock();
-            if lifecycle.state == SessionState::Disconnected {
-                return Ok(());
-            }
-            lifecycle.state = SessionState::Disconnecting;
-            if lifecycle.disconnecting {
-                return Err(BridgeError::Jvm {
-                    message: "session busy (disconnect already in progress)".to_owned(),
-                });
-            }
-            lifecycle.disconnecting = true;
-            DisconnectGuard {
-                session: self,
-                resources: InitResources::default(),
-            }
+        let Some(mut guard) = self.lifecycle.begin_disconnect()? else {
+            return Ok(());
         };
 
         // Close dispatcher submissions and wake any queued (not-yet-started) tasks with Cancelled.
         self.dispatcher.close();
 
-        {
-            let current = std::thread::current().id();
-            let deadline = Instant::now() + timeout;
-            let busy = |active: usize| BridgeError::Jvm {
-                message: format!("session busy ({active} active operation(s))"),
-            };
-            let mut lifecycle = self.lock();
-            while !lifecycle.active_threads.is_empty() {
-                if lifecycle.active_threads.contains(&current) {
-                    return Err(busy(lifecycle.active_threads.len()));
-                }
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(busy(lifecycle.active_threads.len()));
-                };
-                let (next, wait_result) = self
-                    .lifecycle
-                    .drained
-                    .wait_timeout(lifecycle, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                lifecycle = next;
-                if wait_result.timed_out() && !lifecycle.active_threads.is_empty() {
-                    return Err(busy(lifecycle.active_threads.len()));
-                }
-            }
-            guard.resources = std::mem::take(&mut lifecycle.resources);
-        }
+        guard.resources = self.lifecycle.drain_and_take_resources(timeout)?;
 
         if let Some(members) = &self.context.members {
             release_all_on_disconnect(&self.packets, &self.dispatcher, &self.backend, members)?;
@@ -443,7 +293,7 @@ impl Session {
         guard.resources.release_retryable(&self.backend)?;
 
         self.backend.close()?;
-        self.lock().state = SessionState::Disconnected;
+        self.lifecycle.set_disconnected();
         Ok(())
     }
 
@@ -472,51 +322,14 @@ impl Session {
     pub(crate) fn admit(&self) -> Result<OperationGuard> {
         self.lifecycle.admit()
     }
-
-    fn lock(&self) -> MutexGuard<'_, Lifecycle> {
-        self.lifecycle.lock()
-    }
-}
-
-pub(crate) struct OperationGuard(Arc<LifecycleControl>, ThreadId);
-
-impl Drop for OperationGuard {
-    fn drop(&mut self) {
-        let mut lifecycle = self.0.lock();
-        if let Some(pos) = lifecycle.active_threads.iter().position(|id| *id == self.1) {
-            lifecycle.active_threads.swap_remove(pos);
-        }
-        if lifecycle.active_threads.is_empty() {
-            self.0.drained.notify_all();
-        }
-    }
-}
-
-struct DisconnectGuard<'a> {
-    session: &'a Session,
-    resources: InitResources,
-}
-
-impl Drop for DisconnectGuard<'_> {
-    fn drop(&mut self) {
-        let mut lifecycle = self.session.lock();
-        if !self.resources.items.is_empty() {
-            lifecycle.resources.items.append(&mut self.resources.items);
-        }
-        lifecycle.disconnecting = false;
-    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let mut lifecycle = self.lifecycle.lock();
-        if lifecycle.state == SessionState::Disconnected {
+        let Some(resources) = self.lifecycle.take_for_drop() else {
             return;
-        }
-        lifecycle.state = SessionState::Disconnecting;
+        };
         self.dispatcher.close();
-        let resources = std::mem::take(&mut lifecycle.resources);
-        drop(lifecycle);
         // Like disconnect, deliver held packets before discard_all drops them.
         if let Some(members) = &self.context.members {
             let _ =
@@ -543,194 +356,11 @@ impl std::fmt::Debug for Session {
     }
 }
 
-/// Tracks resources acquired during partial initialization so failures roll them back in LIFO order.
-#[derive(Default)]
-pub(crate) struct InitResources {
-    items: Vec<ResourceCleanup>,
-}
-
-impl InitResources {
-    pub(crate) fn push(&mut self, release: impl FnMut(&Backend) -> Result<()> + Send + 'static) {
-        self.items.push(Box::new(release));
-    }
-
-    /// Releases resources in LIFO order, keeping any failed resource and remaining ones for retry.
-    fn release_retryable(&mut self, backend: &Backend) -> Result<()> {
-        while let Some(mut release) = self.items.pop() {
-            if let Err(error) = release(backend) {
-                self.items.push(release);
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
-    /// Best-effort LIFO release for failed initialization (no `Session` exists to retry).
-    fn release_best_effort(&mut self, backend: &Backend) -> Option<BridgeError> {
-        let mut first_error = None;
-        while let Some(mut release) = self.items.pop() {
-            if let Err(error) = release(backend)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        first_error
-    }
-}
-
-pub(crate) enum Backend {
-    Jvm(jvm_link::Connection),
-    #[cfg(test)]
-    Fake(tests::FakeBackend),
-}
-
-impl Backend {
-    pub(crate) fn jvmti_session(&self) -> Result<jvm_link::JvmtiSession<'_>> {
-        match self {
-            Self::Jvm(connection) => connection.jvmti_session().map_err(map_jvm_error),
-            #[cfg(test)]
-            Self::Fake(_) => Err(BridgeError::GameThreadUnavailable),
-        }
-    }
-
-    pub(crate) fn with_env<T>(
-        &self,
-        operation: impl for<'local> FnOnce(&mut Env<'local>) -> jvm_link::Result<T>,
-    ) -> Result<T> {
-        match self {
-            Self::Jvm(connection) => match connection.with_env(|env| {
-                let outcome = operation(env);
-                if let Some(throwable) = env.exception_occurred() {
-                    env.exception_clear();
-                    let (class, message) = describe_throwable(env, &throwable);
-                    return Ok(Err(BridgeError::Java { class, message }));
-                }
-                Ok(outcome.map_err(map_jvm_error))
-            }) {
-                Ok(result) => result,
-                Err(error) => Err(map_jvm_error(error)),
-            },
-            #[cfg(test)]
-            Self::Fake(_) => Err(BridgeError::Jvm {
-                message: "fake backend cannot run JNI operations".to_owned(),
-            }),
-        }
-    }
-
-    pub(crate) fn close(&self) -> Result<()> {
-        match self {
-            Self::Jvm(connection) => connection.close().map_err(map_jvm_error),
-            #[cfg(test)]
-            Self::Fake(fake) => fake.close(),
-        }
-    }
-
-    /// Drop-time cleanup: for `Jvm`, let `jvm_link::Connection::drop` run instead of
-    /// calling `close()`, which would consume and discard any retained unwind cleanup error.
-    fn close_on_drop(&self) {
-        match self {
-            Self::Jvm(_) => {}
-            #[cfg(test)]
-            Self::Fake(fake) => {
-                let _ = fake.close();
-            }
-        }
-    }
-}
-
-pub(crate) fn map_jvm_error(error: jvm_link::Error) -> BridgeError {
-    match error {
-        jvm_link::Error::Closing | jvm_link::Error::Closed => BridgeError::Disconnected,
-        // shortcut: only reachable if jvm-link itself throws outside Backend::with_env
-        // (e.g. connect_existing validation), where no open jvm-link scope exists to inspect
-        // or delete the Global<JThrowable>; upgrade if jvm-link returns owned exception info.
-        jvm_link::Error::JavaException { .. } => BridgeError::Java {
-            class: "java.lang.Throwable".to_owned(),
-            message: None,
-        },
-        other => BridgeError::Jvm {
-            message: other.to_string(),
-        },
-    }
-}
-
-pub(crate) fn describe_throwable(
-    env: &mut Env<'_>,
-    throwable: &jni::objects::JThrowable<'_>,
-) -> (String, Option<String>) {
-    let class = env
-        .get_object_class(throwable)
-        .and_then(|cls| cls.get_name(env))
-        .and_then(|name| name.try_to_string(env))
-        .unwrap_or_else(|_| {
-            env.exception_clear();
-            "java.lang.Throwable".to_owned()
-        });
-    let message = throwable
-        .get_message(env)
-        .and_then(|msg| (!msg.is_null()).then(|| msg.try_to_string(env)).transpose())
-        .unwrap_or_else(|_| {
-            env.exception_clear();
-            None
-        });
-    (class, message)
-}
-
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-
-    pub(crate) struct FakeBackend {
-        events: Arc<Mutex<Vec<&'static str>>>,
-        close_failures_remaining: AtomicUsize,
-        closed: AtomicBool,
-    }
-
-    impl FakeBackend {
-        pub(crate) fn new_for_tests() -> Self {
-            Self::new(Arc::new(Mutex::new(Vec::new())))
-        }
-
-        fn new(events: Arc<Mutex<Vec<&'static str>>>) -> Self {
-            Self {
-                events,
-                close_failures_remaining: AtomicUsize::new(0),
-                closed: AtomicBool::new(false),
-            }
-        }
-
-        fn with_close_failures(events: Arc<Mutex<Vec<&'static str>>>, failures: usize) -> Self {
-            Self {
-                events,
-                close_failures_remaining: AtomicUsize::new(failures),
-                closed: AtomicBool::new(false),
-            }
-        }
-
-        pub(super) fn close(&self) -> Result<()> {
-            if self.closed.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            let remaining = self.close_failures_remaining.load(Ordering::SeqCst);
-            if remaining > 0 {
-                self.close_failures_remaining
-                    .store(remaining - 1, Ordering::SeqCst);
-                self.events.lock().unwrap().push("close_err");
-                return Err(BridgeError::Jvm {
-                    message: "cleanup pending".to_owned(),
-                });
-            }
-            self.closed.store(true, Ordering::SeqCst);
-            self.events.lock().unwrap().push("close_ok");
-            Ok(())
-        }
-    }
-
+    use crate::runtime::backend::FakeBackend;
+    use std::sync::{Arc, Barrier};
     #[test]
     fn session_is_send_and_sync() {
         fn check<T: Send + Sync>() {}

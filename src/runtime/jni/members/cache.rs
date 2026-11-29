@@ -1,287 +1,27 @@
+use super::{
+    CooldownPercentArg, ExpectedField, ExpectedMethod, FallDistanceType, FieldHandle,
+    FovReturnType, MethodHandle, MoveEntityRotType, ResolvedField, ResolvedMethod,
+    SYM_ENTITY_FALL_DISTANCE, SYM_GAME_RENDERER_GET_FOV, SYM_ITEM_COOLDOWNS_GET_PERCENT,
+    SYM_ITEM_STACK_GET_ITEM, SYM_MOVE_ENTITY_PACKET_GET_X_ROT, SYM_MOVE_ENTITY_PACKET_GET_Y_ROT,
+    classify_cooldown_percent, classify_fall_distance, classify_get_fov, classify_move_entity_rot,
+    resolve_class_mapping, signature_mismatch, unpack_packet_degrees,
+};
 use crate::{
     BridgeError, Result,
-    environment::{load_class, map_local_jni_error},
+    runtime::probe::{load_class, map_local_jni_error},
 };
 use jvm_link::jni::{
     Env,
-    ids::{JFieldID, JMethodID, JStaticFieldID, JStaticMethodID},
     objects::{JClass, JObject, JValue},
     refs::Global,
     signature::{JavaType, Primitive, ReturnType, RuntimeFieldSignature, RuntimeMethodSignature},
     strings::JNIString,
 };
-use mc_mappings::{ClassId, FieldId, MethodId, ResolveError, ResolvedMember, Selection};
+use mc_mappings::{FieldId, MethodId, ResolveError, ResolvedMember, Selection};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-
-/// Semantic symbols with version-specific JVM descriptors.
-pub(crate) const SYM_ENTITY_FALL_DISTANCE: &str = "minecraft.entity.fall_distance";
-pub(crate) const SYM_GAME_RENDERER_GET_FOV: &str = "minecraft.game_renderer.get_fov";
-pub(crate) const SYM_ITEM_COOLDOWNS_GET_PERCENT: &str =
-    "minecraft.item_cooldowns.get_cooldown_percent";
-pub(crate) const SYM_ITEM_STACK_GET_ITEM: &str = "minecraft.item_stack.get_item";
-pub(crate) const SYM_MOVE_ENTITY_PACKET_GET_Y_ROT: &str = "minecraft.move_entity_packet.get_y_rot";
-pub(crate) const SYM_MOVE_ENTITY_PACKET_GET_X_ROT: &str = "minecraft.move_entity_packet.get_x_rot";
-
-const SYM_CAMERA: &str = "minecraft.camera";
-const SYM_ITEM: &str = "minecraft.item";
-const SYM_ITEM_STACK: &str = "minecraft.item_stack";
-
-/// Expected shape of a Java field, verified before any JNI lookup or access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExpectedField {
-    pub(crate) is_static: bool,
-    pub(crate) ty: JavaType,
-}
-
-impl ExpectedField {
-    pub(crate) const fn instance(ty: JavaType) -> Self {
-        Self {
-            is_static: false,
-            ty,
-        }
-    }
-
-    pub(crate) const fn static_field(ty: JavaType) -> Self {
-        Self {
-            is_static: true,
-            ty,
-        }
-    }
-}
-
-/// Expected shape of a Java method (or constructor), verified before any JNI lookup or call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExpectedMethod<'a> {
-    pub(crate) is_static: bool,
-    pub(crate) args: &'a [JavaType],
-    pub(crate) ret: ReturnType,
-}
-
-impl<'a> ExpectedMethod<'a> {
-    pub(crate) const fn instance(args: &'a [JavaType], ret: ReturnType) -> Self {
-        Self {
-            is_static: false,
-            args,
-            ret,
-        }
-    }
-
-    pub(crate) const fn static_method(args: &'a [JavaType], ret: ReturnType) -> Self {
-        Self {
-            is_static: true,
-            args,
-            ret,
-        }
-    }
-}
-
-/// Cached JNI field identifier (instance or static).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum FieldHandle {
-    Instance(JFieldID),
-    Static(JStaticFieldID),
-}
-
-/// Cached JNI method identifier (instance/constructor or static).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum MethodHandle {
-    Instance(JMethodID),
-    Static(JStaticMethodID),
-}
-
-/// Resolved, signature-checked field metadata returned from [`MemberCache`].
-#[derive(Debug)]
-pub(crate) struct ResolvedField {
-    pub(crate) owner_runtime: &'static str,
-    pub(crate) handle: FieldHandle,
-    pub(crate) ty: JavaType,
-}
-
-impl ResolvedField {
-    pub(crate) fn is_static(&self) -> bool {
-        matches!(self.handle, FieldHandle::Static(_))
-    }
-
-    pub(crate) fn instance_id(&self, symbol: &str) -> Result<JFieldID> {
-        match self.handle {
-            FieldHandle::Instance(id) => Ok(id),
-            FieldHandle::Static(_) => Err(signature_mismatch(
-                symbol,
-                "expected instance field, resolved static field",
-            )),
-        }
-    }
-
-    pub(crate) fn static_id(&self, symbol: &str) -> Result<JStaticFieldID> {
-        match self.handle {
-            FieldHandle::Static(id) => Ok(id),
-            FieldHandle::Instance(_) => Err(signature_mismatch(
-                symbol,
-                "expected static field, resolved instance field",
-            )),
-        }
-    }
-}
-
-/// Resolved, signature-checked method metadata returned from [`MemberCache`].
-#[derive(Debug)]
-pub(crate) struct ResolvedMethod {
-    pub(crate) owner_runtime: &'static str,
-    pub(crate) handle: MethodHandle,
-    pub(crate) args: Vec<JavaType>,
-    pub(crate) ret: ReturnType,
-}
-
-impl ResolvedMethod {
-    pub(crate) fn is_static(&self) -> bool {
-        matches!(self.handle, MethodHandle::Static(_))
-    }
-
-    pub(crate) fn instance_id(&self, symbol: &str) -> Result<JMethodID> {
-        match self.handle {
-            MethodHandle::Instance(id) => Ok(id),
-            MethodHandle::Static(_) => Err(signature_mismatch(
-                symbol,
-                "expected instance method, resolved static method",
-            )),
-        }
-    }
-
-    pub(crate) fn static_id(&self, symbol: &str) -> Result<JStaticMethodID> {
-        match self.handle {
-            MethodHandle::Static(id) => Ok(id),
-            MethodHandle::Instance(_) => Err(signature_mismatch(
-                symbol,
-                "expected static method, resolved instance method",
-            )),
-        }
-    }
-}
-
-/// Descriptor-driven variant for `minecraft.entity.fall_distance`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FallDistanceType {
-    Float,
-    Double,
-}
-
-/// Descriptor-driven variant for `minecraft.game_renderer.get_fov`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FovReturnType {
-    Double,
-    Float,
-}
-
-/// Descriptor-driven variant for `minecraft.item_cooldowns.get_cooldown_percent`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CooldownPercentArg {
-    Item,
-    ItemStack,
-}
-
-/// Descriptor-driven variant for `minecraft.move_entity_packet.get_y_rot` / `get_x_rot`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MoveEntityRotType {
-    Byte,
-    Float,
-}
-
-/// Converts a Minecraft 1.21 packed packet rotation byte into degrees (matches `Mth.unpackDegrees`).
-pub(crate) fn unpack_packet_degrees(packed: i8) -> f32 {
-    (i32::from(packed) * 360) as f32 / 256.0
-}
-
-pub(crate) fn classify_fall_distance(member: &ResolvedMember<'_>) -> Result<FallDistanceType> {
-    if member.is_static {
-        return Err(signature_mismatch(
-            SYM_ENTITY_FALL_DISTANCE,
-            "expected instance field, resolved static field",
-        ));
-    }
-    match member.descriptor.as_str() {
-        "F" => Ok(FallDistanceType::Float),
-        "D" => Ok(FallDistanceType::Double),
-        _ => Err(signature_mismatch(
-            SYM_ENTITY_FALL_DISTANCE,
-            "expected float (F) or double (D) field descriptor",
-        )),
-    }
-}
-
-pub(crate) fn classify_get_fov(
-    selection: Selection<'_>,
-    member: &ResolvedMember<'_>,
-) -> Result<FovReturnType> {
-    if member.is_static {
-        return Err(signature_mismatch(
-            SYM_GAME_RENDERER_GET_FOV,
-            "expected instance method, resolved static method",
-        ));
-    }
-    let camera_runtime = resolve_class_mapping(selection, SYM_CAMERA)?;
-    let expected_double = format!("(L{camera_runtime};FZ)D");
-    let expected_float = format!("(L{camera_runtime};FZ)F");
-    if member.descriptor == expected_double {
-        Ok(FovReturnType::Double)
-    } else if member.descriptor == expected_float {
-        Ok(FovReturnType::Float)
-    } else {
-        Err(signature_mismatch(
-            SYM_GAME_RENDERER_GET_FOV,
-            "expected (Camera, float, boolean) -> double|float method descriptor",
-        ))
-    }
-}
-
-pub(crate) fn classify_cooldown_percent(
-    selection: Selection<'_>,
-    member: &ResolvedMember<'_>,
-) -> Result<CooldownPercentArg> {
-    if member.is_static {
-        return Err(signature_mismatch(
-            SYM_ITEM_COOLDOWNS_GET_PERCENT,
-            "expected instance method, resolved static method",
-        ));
-    }
-    let item_runtime = resolve_class_mapping(selection, SYM_ITEM)?;
-    let item_stack_runtime = resolve_class_mapping(selection, SYM_ITEM_STACK)?;
-    let expected_item = format!("(L{item_runtime};F)F");
-    let expected_item_stack = format!("(L{item_stack_runtime};F)F");
-    if member.descriptor == expected_item {
-        Ok(CooldownPercentArg::Item)
-    } else if member.descriptor == expected_item_stack {
-        Ok(CooldownPercentArg::ItemStack)
-    } else {
-        Err(signature_mismatch(
-            SYM_ITEM_COOLDOWNS_GET_PERCENT,
-            "expected (Item|ItemStack, float) -> float method descriptor",
-        ))
-    }
-}
-
-pub(crate) fn classify_move_entity_rot(
-    symbol: &str,
-    member: &ResolvedMember<'_>,
-) -> Result<MoveEntityRotType> {
-    if member.is_static {
-        return Err(signature_mismatch(
-            symbol,
-            "expected instance method, resolved static method",
-        ));
-    }
-    match member.descriptor.as_str() {
-        "()B" => Ok(MoveEntityRotType::Byte),
-        "()F" => Ok(MoveEntityRotType::Float),
-        _ => Err(signature_mismatch(
-            symbol,
-            "expected () -> byte|float method descriptor",
-        )),
-    }
-}
-
 struct CacheState {
     destroyed: bool,
     class_loader: Option<Global<JObject<'static>>>,
@@ -928,17 +668,6 @@ impl MemberCache {
     }
 }
 
-fn resolve_class_mapping<'a>(selection: Selection<'a>, symbol: &str) -> Result<&'a str> {
-    let id = parse_class_id(symbol)?;
-    selection
-        .class(&id)
-        .map(|c| c.runtime_name)
-        .map_err(|source| BridgeError::Mapping {
-            symbol: symbol.to_owned(),
-            source,
-        })
-}
-
 fn resolve_field_mapping<'a>(selection: Selection<'a>, symbol: &str) -> Result<ResolvedMember<'a>> {
     let id = parse_field_id(symbol)?;
     selection.field(&id).map_err(|source| BridgeError::Mapping {
@@ -958,13 +687,6 @@ fn resolve_method_mapping<'a>(
             symbol: symbol.to_owned(),
             source,
         })
-}
-
-fn parse_class_id(symbol: &str) -> Result<ClassId> {
-    symbol.parse().map_err(|e| BridgeError::Mapping {
-        symbol: symbol.to_owned(),
-        source: ResolveError::InvalidData(format!("invalid class identifier: {e}")),
-    })
 }
 
 fn parse_field_id(symbol: &str) -> Result<FieldId> {
@@ -1042,19 +764,12 @@ fn format_java_types(types: &[JavaType]) -> String {
     types.iter().map(ToString::to_string).collect()
 }
 
-fn signature_mismatch(symbol: &str, detail: impl Into<String>) -> BridgeError {
-    BridgeError::Mapping {
-        symbol: symbol.to_owned(),
-        source: ResolveError::InvalidData(detail.into()),
-    }
-}
-
 fn map_member_lookup_error(
     env: &mut Env<'_>,
     symbol: &str,
     error: jvm_link::jni::errors::Error,
 ) -> BridgeError {
-    use crate::session::describe_throwable;
+    use crate::runtime::backend::describe_throwable;
     use jvm_link::jni::errors::Error as JniError;
 
     // `jni` 0.22's `get_*_id` catches NoSuchFieldError/NoSuchMethodError/ExceptionInInitializerError
@@ -1110,7 +825,7 @@ fn map_jvm_link_local_error(env: &mut Env<'_>, error: jvm_link::Error) -> Bridge
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::environment::dataset;
+    use crate::runtime::probe::dataset;
     use mc_mappings::{Launcher, Loader};
     use std::collections::HashSet;
 
@@ -1127,7 +842,7 @@ mod tests {
         ("1.21.11", Launcher::Lunar, Loader::Fabric),
     ];
 
-    const SYMBOLS_MD: &str = include_str!("../spec/integration/symbols.md");
+    const SYMBOLS_MD: &str = include_str!("../../../../spec/integration/symbols.md");
 
     /// Extracts every `minecraft.<id>` token referenced in `spec/integration/symbols.md`.
     fn extract_spec_class_ids(markdown: &str) -> Vec<String> {

@@ -1,9 +1,11 @@
 use crate::{
     BridgeError, Result,
-    environment::{jstr, map_local_jni_error, msig},
-    mapped::Mapped,
-    members::MemberCache,
-    session::Backend,
+    runtime::{
+        assets,
+        backend::Backend,
+        jni::{mapped::Mapped, members::MemberCache},
+        probe::{jstr, map_local_jni_error, msig},
+    },
 };
 use jvm_link::jni::{
     Env, NativeMethod,
@@ -176,12 +178,9 @@ impl Dispatcher {
                 &[(&urls).into(), (&JObject::null()).into()],
             )?;
             let loader = env.cast_local::<JClassLoader>(loader)?;
-            // Regenerate from GameTask.java with javac --release 21 -g:none.
-            let class = env.define_class(
-                Some(jstr(c"mcbridge/GameTask")),
-                &loader,
-                include_bytes!("GameTask.class"),
-            )?;
+            // Regenerate from java/src/GameTask.java with javac --release 21 -g:none.
+            let class =
+                env.define_class(Some(jstr(c"mcbridge/GameTask")), &loader, assets::GAME_TASK)?;
             let global = env.new_global_ref(&class)?;
             let complete = unsafe {
                 NativeMethod::from_raw_parts(jstr(c"complete"), jstr(c"(J)V"), complete as *mut _)

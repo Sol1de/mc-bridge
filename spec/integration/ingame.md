@@ -81,7 +81,7 @@ session.
 ```
 
 Disconnects any open session and exits the watcher thread so a fresh DLL injection (e.g. after
-rebuilding) can attach cleanly. If a Java helper in `src/*.java` changed, restart the game before
+rebuilding) can attach cleanly. If a Java helper in `java/src/*.java` changed, restart the game before
 re-injecting: the JVM keeps the old helper classes, and mc-bridge refuses them.
 
 ## 4. Read the reports

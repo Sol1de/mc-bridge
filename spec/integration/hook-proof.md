@@ -91,9 +91,9 @@ packets and discard its queue when it closes.
 Regenerate the embedded hook and dispatch classes with the Java 21 compiler.
 
 ```powershell
-javac --patch-module java.base=src --release 21 -g:none -d target/hook-java src/BridgeTransform.java src/McBridgeHooks.java src/McBridgeTiming.java
-javac --release 21 -g:none -d target/hook-java src/GameTask.java
-Copy-Item -LiteralPath 'target/hook-java/jdk/internal/org/objectweb/asm/commons/BridgeTransform.class', 'target/hook-java/jdk/internal/org/objectweb/asm/commons/BridgeTransform$HookAdvice.class', 'target/hook-java/jdk/internal/org/objectweb/asm/commons/BridgeTransform$Spec.class', 'target/hook-java/java/lang/McBridgeHooks.class', 'target/hook-java/java/lang/McBridgeTiming.class', 'target/hook-java/mcbridge/GameTask.class' -Destination src
+javac --patch-module java.base=java/src --release 21 -g:none -d target/hook-java java/src/BridgeTransform.java java/src/McBridgeHooks.java java/src/McBridgeTiming.java
+javac --release 21 -g:none -d target/hook-java java/src/GameTask.java
+Copy-Item -LiteralPath 'target/hook-java/jdk/internal/org/objectweb/asm/commons/BridgeTransform.class', 'target/hook-java/jdk/internal/org/objectweb/asm/commons/BridgeTransform$HookAdvice.class', 'target/hook-java/jdk/internal/org/objectweb/asm/commons/BridgeTransform$Spec.class', 'target/hook-java/java/lang/McBridgeHooks.class', 'target/hook-java/java/lang/McBridgeTiming.class', 'target/hook-java/mcbridge/GameTask.class' -Destination java/bytecode
 ```
 
 ## Validation

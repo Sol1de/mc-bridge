@@ -255,10 +255,10 @@ pub extern "system" fn Java_HookHost_verifyTimingArtifact(
     profile: sys::jstring,
     loader: sys::jobject,
 ) -> sys::jboolean {
-    use crate::{
-        members::MemberCache,
-        session::Backend,
-        timing_hooks::{TimingHook, TimingHooks},
+    use crate::runtime::{
+        backend::Backend,
+        hooks::timing::{TimingHook, TimingHooks},
+        jni::members::MemberCache,
     };
 
     let result = std::panic::catch_unwind(|| {
@@ -272,7 +272,7 @@ pub extern "system" fn Java_HookHost_verifyTimingArtifact(
                 let version = parts.next().unwrap();
                 let launcher = crate::parse_launcher(parts.next().unwrap());
                 let loader_kind = crate::parse_loader(parts.next().unwrap());
-                let selection = crate::environment::dataset()
+                let selection = crate::runtime::probe::dataset()
                     .unwrap()
                     .select(version, launcher, loader_kind)
                     .unwrap();
@@ -306,11 +306,15 @@ pub extern "system" fn Java_HookHost_verifyObserveArtifact(
     loader: sys::jobject,
 ) -> sys::jboolean {
     use crate::{
-        bytecode::{acquire_timing_binding, lock_registry, release_timing_binding},
         error::BridgeError,
-        hooks::{HookTarget, InterceptKind, ObserveKind},
-        members::MemberCache,
-        session::Backend,
+        runtime::{
+            backend::Backend,
+            hooks::{
+                bytecode::{acquire_timing_binding, lock_registry, release_timing_binding},
+                registry::{HookTarget, InterceptKind, ObserveKind},
+            },
+            jni::members::MemberCache,
+        },
     };
 
     let result = std::panic::catch_unwind(|| {
@@ -324,7 +328,7 @@ pub extern "system" fn Java_HookHost_verifyObserveArtifact(
                 let version = parts.next().unwrap();
                 let launcher = crate::parse_launcher(parts.next().unwrap());
                 let loader_kind = crate::parse_loader(parts.next().unwrap());
-                let selection = crate::environment::dataset()
+                let selection = crate::runtime::probe::dataset()
                     .unwrap()
                     .select(version, launcher, loader_kind)
                     .unwrap();

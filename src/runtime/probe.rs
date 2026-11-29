@@ -1,4 +1,4 @@
-use crate::{BridgeError, Result, session::describe_throwable};
+use crate::{BridgeError, Environment, Result, runtime::backend::describe_throwable};
 use jvm_link::jni::{
     self, Env,
     objects::{JByteArray, JClass, JObject, JObjectArray},
@@ -7,27 +7,7 @@ use jvm_link::jni::{
     strings::JNIStr,
 };
 use mc_mappings::{ClassId, Dataset, Launcher, Loader, ResolveError, Selection};
-use std::{ffi::CStr, fmt, sync::OnceLock};
-
-/// Detected Minecraft runtime environment, as selected in `mc-mappings`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Environment {
-    pub minecraft_version: String,
-    pub launcher: Launcher,
-    pub loader: Loader,
-}
-
-impl fmt::Display for Environment {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Minecraft {} (launcher: {}, loader: {})",
-            self.minecraft_version,
-            self.launcher.as_str(),
-            self.loader.as_str()
-        )
-    }
-}
+use std::{ffi::CStr, sync::OnceLock};
 
 /// Bootstrap probe class names (binary dotted names for `Class.forName(..., false, loader)`).
 /// None of these are Minecraft classes, preventing circular dependency on mappings.

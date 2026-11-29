@@ -1,8 +1,7 @@
 use crate::{
     BridgeError, ItemStackInfo, Result, Session,
-    environment::map_local_jni_error,
-    mapped::Mapped,
-    player::{read_equipment_slot, read_item},
+    api::player::{read_equipment_slot, read_item},
+    runtime::{jni::mapped::Mapped, probe::map_local_jni_error},
 };
 use jvm_link::jni::{
     objects::{JObject, JValue},
@@ -170,7 +169,7 @@ const INT: JavaType = JavaType::Primitive(Primitive::Int);
 const VOID: ReturnType = ReturnType::Primitive(Primitive::Void);
 
 fn validate_hotbar_slot(slot: u8) -> Result<()> {
-    if slot >= crate::input::HOTBAR_SLOTS {
+    if slot >= crate::api::input::HOTBAR_SLOTS {
         return Err(BridgeError::invalid(
             "slot",
             "hotbar slot must be between 0 and 8",
