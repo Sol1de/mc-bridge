@@ -1,8 +1,10 @@
 use crate::{
     BlockPos, BridgeError, Direction, Hit, Result, Session,
-    environment::map_local_jni_error,
-    mapped::Mapped,
-    world::{new_block_pos, new_vec3},
+    runtime::{
+        jni::mapped::Mapped,
+        probe::map_local_jni_error,
+        world_cache::{new_block_pos, new_vec3},
+    },
 };
 use jvm_link::jni::{
     objects::{JObject, JValue},

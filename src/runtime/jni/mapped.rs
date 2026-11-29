@@ -1,7 +1,9 @@
 use crate::{
     BridgeError, Result, Vec3,
-    environment::{jstr, map_local_jni_error, msig},
-    members::{ExpectedField, ExpectedMethod, MemberCache},
+    runtime::{
+        jni::members::{ExpectedField, ExpectedMethod, MemberCache},
+        probe::{jstr, map_local_jni_error, msig},
+    },
 };
 use jvm_link::jni::{
     Env,

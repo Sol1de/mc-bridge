@@ -1,7 +1,9 @@
 use crate::{
     BridgeError, Result, Session,
-    environment::{jstr, map_local_jni_error, msig},
-    mapped::Mapped,
+    runtime::{
+        jni::mapped::Mapped,
+        probe::{jstr, map_local_jni_error, msig},
+    },
 };
 use jvm_link::jni::{
     objects::{JObject, JObjectArray, JValue},

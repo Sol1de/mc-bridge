@@ -1,5 +1,7 @@
 use crate::{
-    BridgeError, Key, Result, Session, environment::map_local_jni_error, input, mapped::Mapped,
+    BridgeError, Key, Result, Session,
+    api::input,
+    runtime::{jni::mapped::Mapped, probe::map_local_jni_error},
 };
 use jvm_link::jni::{
     objects::{JObject, JValue},
@@ -110,7 +112,7 @@ impl Session {
                 return Ok(None);
             }
             let id = game.call_int(player, "minecraft.entity.get_id")?;
-            let handle = crate::world::WorldCache::handle(cache, game, player, id)?;
+            let handle = crate::runtime::world_cache::WorldCache::handle(cache, game, player, id)?;
             read_player(game, &controller, player, handle, legacy_profile).map(Some)
         })
         .map(Option::flatten)

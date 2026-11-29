@@ -14,6 +14,16 @@ Camera reads use the FOV computed by the world renderer, with a tick-end estimat
 observed render. The tick hook reapplies the configured rate when the level or its tick rate
 changes, including after setting the scale on the title screen.
 
+## Repository layout
+
+- `java/src/` — minimal Java 21 helper sources (`GameTask`, `McBridgeHooks`, `McBridgeTiming`, `BridgeTransform`)
+- `java/bytecode/` — precompiled `.class` helpers embedded by Rust (verified against `java/src/` by `tests/java21-host/run.ps1`)
+- `src/lib.rs`, `src/error.rs` — crate entry point, public re-exports, and `BridgeError`
+- `src/api/` — public façade types and `Session` operations, mirroring `spec/api/`
+- `src/runtime/` — crate-private JVM/JNI/JVMTI plumbing (`assets`, `backend`, `lifecycle`, `dispatch`, `probe`, `world_cache`, `jni/`, `hooks/`, `packets/`)
+- `spec/` — frozen API catalog and integration contracts
+- `tests/` — Java 21 technical host (`java21-host`) and in-game validation agent (`ingame-agent`)
+
 ## Specification
 
 The API catalog lives in [spec/](spec/), in reading order:

@@ -1,13 +1,15 @@
 use crate::{
     BridgeError, Result,
-    bytecode::{
-        HookKey, acquire_timing_binding, bootstrap_class, check_owner, release_timing_binding,
+    runtime::{
+        assets,
+        backend::{Backend, describe_throwable},
+        dispatch::Dispatcher,
+        hooks::bytecode::{
+            HookKey, acquire_timing_binding, bootstrap_class, check_owner, release_timing_binding,
+        },
+        jni::{mapped::Mapped, members::MemberCache},
+        probe::{fsig, jstr, map_local_jni_error, msig},
     },
-    dispatch::Dispatcher,
-    environment::{fsig, jstr, map_local_jni_error, msig},
-    mapped::Mapped,
-    members::MemberCache,
-    session::{Backend, describe_throwable},
 };
 use jvm_link::jni::{
     Env,
@@ -127,7 +129,7 @@ impl TimingHooks {
                 .map_err(|error| map_local_jni_error(env, error))?;
             return state_for(env, &state_class, &owner, c"get");
         }
-        let state_class = bootstrap_class(env, STATE, include_bytes!("McBridgeTiming.class"))?;
+        let state_class = bootstrap_class(env, STATE, assets::MC_BRIDGE_TIMING)?;
         let state = state_for(env, &state_class, &owner, c"get")?;
         if !state.is_null() {
             check_owner(env)?;
@@ -225,11 +227,8 @@ impl TimingHooks {
                 let done = match backend
                     .with_env(|env| {
                         Ok((|| {
-                            let state_class = bootstrap_class(
-                                env,
-                                STATE,
-                                include_bytes!("McBridgeTiming.class"),
-                            )?;
+                            let state_class =
+                                bootstrap_class(env, STATE, assets::MC_BRIDGE_TIMING)?;
                             let owner = hook.owner(env, members)?;
                             let state = state_for(env, &state_class, &owner, c"get")?;
                             if owners(env, &state)? > 1 {
@@ -286,11 +285,8 @@ impl TimingHooks {
                     match backend
                         .with_env(|env| {
                             Ok((|| {
-                                let state_class = bootstrap_class(
-                                    env,
-                                    STATE,
-                                    include_bytes!("McBridgeTiming.class"),
-                                )?;
+                                let state_class =
+                                    bootstrap_class(env, STATE, assets::MC_BRIDGE_TIMING)?;
                                 let owner = hook.owner(env, members)?;
                                 release_timing_binding(backend, env, &owner, hook.hook_key())?;
                                 remove_state(env, &state_class, &owner)?;

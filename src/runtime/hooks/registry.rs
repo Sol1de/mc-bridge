@@ -1,13 +1,13 @@
 use crate::{
-    BridgeError, Result, Session,
-    bytecode::{HookBinding, HookKey, lock_registry},
-    environment::map_local_jni_error,
-    mapped::Mapped,
-    members::MemberCache,
-    packets::{
-        PacketDecision, PacketEvent, PacketKind, SessionPackets, release_unsubscribed_packets,
+    BridgeError, Frame, GameTick, PacketDecision, PacketEvent, PacketKind, Result, Session,
+    runtime::{
+        backend::Backend,
+        hooks::bytecode::{HookBinding, HookKey, lock_registry},
+        jni::{mapped::Mapped, members::MemberCache},
+        lifecycle::LifecycleControl,
+        packets::state::{SessionPackets, release_unsubscribed_packets},
+        probe::map_local_jni_error,
     },
-    session::{Backend, LifecycleControl},
 };
 use jvm_link::jni::sys;
 use std::{
@@ -28,83 +28,6 @@ type ActiveSubsMap = HashMap<(i64, u16), Vec<Arc<SubEntry>>>;
 
 static NEXT_GENERATION: AtomicI64 = AtomicI64::new(1);
 static ACTIVE_SUBS: LazyLock<Mutex<ActiveSubsMap>> = LazyLock::new(Mutex::default);
-
-/// Tick notification emitted at the normal end of `Minecraft.tick()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GameTick {
-    pub index: u64,
-}
-
-/// Frame notification emitted at the normal return of `GameRenderer.pick(float)` during rendering
-/// (`pick(1.0F)` calls originating from `Minecraft.tick()` are ignored).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Frame {
-    pub partial_tick: f32,
-}
-
-/// Handle for an active hook subscription. Dropping it unsubscribes on a best-effort basis.
-#[derive(Debug)]
-pub struct Subscription {
-    entry: Arc<SubEntry>,
-}
-
-impl Subscription {
-    /// Stops delivering callbacks, waits for any in-flight callback on another thread to finish,
-    /// releases any held packets whose kinds no longer have active subscribers, and restores
-    /// hooked methods when no subscribers remain. Idempotent and retryable.
-    pub fn unsubscribe(&self) -> Result<()> {
-        self.entry.deactivate();
-        self.entry.wait_until_idle();
-        if self.entry.is_restored() {
-            return Ok(());
-        }
-        let _op_guard = if self.entry.is_running_on_current_thread() {
-            None
-        } else {
-            match self.entry.lifecycle.admit() {
-                Ok(guard) => Some(guard),
-                // Session::disconnect already owns teardown and bytecode restoration.
-                Err(BridgeError::Disconnected) => return Ok(()),
-                Err(err) => return Err(err),
-            }
-        };
-        if let Some(packets) = self.entry.packets.as_ref().and_then(Weak::upgrade) {
-            release_unsubscribed_packets(&packets, &self.entry.packet_kinds)?;
-        }
-        let mut registry = lock_registry();
-        if self.entry.is_restored() {
-            return Ok(());
-        }
-        let Some(backend) = self.entry.backend.upgrade() else {
-            self.entry.mark_restored();
-            return Ok(());
-        };
-        backend.with_env(|env| Ok(registry.remove_subscription(&backend, env, &self.entry)))??;
-        self.entry.mark_restored();
-        drop(registry);
-        if let Some(hooks) = self.entry.hooks.upgrade() {
-            hooks.remove_restored(&self.entry);
-        }
-        Ok(())
-    }
-
-    /// Returns `true` while this subscription is active and can still deliver callbacks.
-    pub fn is_active(&self) -> bool {
-        self.entry.is_active()
-    }
-
-    /// Pops the oldest error recorded by this subscription (for example a callback panic).
-    pub fn take_error(&self) -> Option<BridgeError> {
-        self.entry.take_error()
-    }
-}
-
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        let _ = self.unsubscribe();
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ObserveKind {
     PreTick = 0,
@@ -374,7 +297,43 @@ impl SubEntry {
         errors.push_back(error);
     }
 
-    fn take_error(&self) -> Option<BridgeError> {
+    pub(crate) fn unsubscribe(self: &Arc<Self>) -> Result<()> {
+        self.deactivate();
+        self.wait_until_idle();
+        if self.is_restored() {
+            return Ok(());
+        }
+        let _op_guard = if self.is_running_on_current_thread() {
+            None
+        } else {
+            match self.lifecycle.admit() {
+                Ok(guard) => Some(guard),
+                // Session::disconnect already owns teardown and bytecode restoration.
+                Err(BridgeError::Disconnected) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        };
+        if let Some(packets) = self.packets.as_ref().and_then(Weak::upgrade) {
+            release_unsubscribed_packets(&packets, &self.packet_kinds)?;
+        }
+        let mut registry = lock_registry();
+        if self.is_restored() {
+            return Ok(());
+        }
+        let Some(backend) = self.backend.upgrade() else {
+            self.mark_restored();
+            return Ok(());
+        };
+        backend.with_env(|env| Ok(registry.remove_subscription(&backend, env, self)))??;
+        self.mark_restored();
+        drop(registry);
+        if let Some(hooks) = self.hooks.upgrade() {
+            hooks.remove_restored(self);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_error(&self) -> Option<BridgeError> {
         self.errors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -555,78 +514,22 @@ impl SessionHooks {
             .native_acquired = false;
         Ok(())
     }
-}
 
-impl Session {
-    /// Subscribes to `LocalPlayer.sendPosition()` entry (after tick movement, before packet send).
-    pub fn subscribe_pre_tick(&self, cb: impl FnMut() + Send + 'static) -> Result<Subscription> {
-        self.subscribe_targets(
-            vec![HookTarget::Observe(ObserveKind::PreTick)],
-            Vec::new(),
-            None,
-            Callback::PreTick(Box::new(cb)),
-        )
-    }
-
-    /// Subscribes to normal returns of `Minecraft.tick()` (including on the title screen).
-    pub fn subscribe_ticks(
-        &self,
-        cb: impl FnMut(GameTick) + Send + 'static,
-    ) -> Result<Subscription> {
-        self.subscribe_targets(
-            vec![HookTarget::Observe(ObserveKind::Tick)],
-            Vec::new(),
-            None,
-            Callback::Tick {
-                next_index: 0,
-                cb: Box::new(cb),
-            },
-        )
-    }
-
-    /// Subscribes to normal returns of `GameRenderer.pick(float)` during frame rendering
-    /// (ignoring `pick(1.0F)` calls from `Minecraft.tick()`).
-    pub fn subscribe_frames(&self, cb: impl FnMut(Frame) + Send + 'static) -> Result<Subscription> {
-        self.subscribe_targets(
-            vec![
-                HookTarget::Observe(ObserveKind::Frame),
-                HookTarget::FrameTickGuard,
-            ],
-            Vec::new(),
-            None,
-            Callback::Frame(Box::new(cb)),
-        )
-    }
-
-    pub(crate) fn subscribe_packet_targets(
-        &self,
-        targets: Vec<HookTarget>,
-        packet_kinds: Vec<PacketKind>,
-        callback: Callback,
-    ) -> Result<Subscription> {
-        self.subscribe_targets(
-            targets,
-            packet_kinds,
-            Some(Arc::downgrade(&self.packets)),
-            callback,
-        )
-    }
-
-    fn subscribe_targets(
-        &self,
+    pub(crate) fn subscribe_targets(
+        self: &Arc<Self>,
+        session: &Session,
         targets: Vec<HookTarget>,
         packet_kinds: Vec<PacketKind>,
         packets: Option<Weak<SessionPackets>>,
         callback: Callback,
-    ) -> Result<Subscription> {
-        let Some(members_arc) = self.members_arc() else {
+    ) -> Result<Arc<SubEntry>> {
+        let Some(members_arc) = session.members_arc() else {
             return Err(BridgeError::Disconnected);
         };
         let members_arc = members_arc.clone();
-        let backend = self.backend.clone();
-        let lifecycle = self.lifecycle.clone();
-        let session_hooks = self.hooks.clone();
-
+        let backend = session.backend.clone();
+        let lifecycle = session.lifecycle.clone();
+        let session_hooks = self.clone();
         let mut resolved_methods = Vec::with_capacity(targets.len());
         for &target in &targets {
             let symbol = target.symbol();
@@ -640,7 +543,7 @@ impl Session {
             resolved_methods.push((target, method));
         }
 
-        let entry = self.with_members(move |env, members| {
+        let entry = session.with_members(move |env, members| {
             let mut registry = lock_registry();
             let acquire_native = {
                 let state = session_hooks
@@ -774,7 +677,7 @@ impl Session {
             Ok(entry)
         })?;
 
-        Ok(Subscription { entry })
+        Ok(entry)
     }
 }
 
@@ -902,10 +805,11 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Subscription;
 
     fn fake_backend() -> Arc<Backend> {
         Arc::new(Backend::Fake(
-            crate::session::tests::FakeBackend::new_for_tests(),
+            crate::runtime::backend::FakeBackend::new_for_tests(),
         ))
     }
 
@@ -919,7 +823,7 @@ mod tests {
             active: AtomicBool::new(true),
             targets: Mutex::new(vec![(generation, HookTarget::Observe(ObserveKind::Tick))]),
             packet_kinds: Vec::new(),
-            lifecycle: Arc::new(LifecycleControl::fake_for_tests()),
+            lifecycle: LifecycleControl::new(crate::runtime::backend::InitResources::default()),
             backend: Arc::downgrade(backend),
             members: Weak::new(),
             packets: None,
@@ -967,22 +871,21 @@ mod tests {
     #[test]
     fn self_unsubscribe_does_not_deadlock_while_in_flight() {
         let backend = fake_backend();
-        let sub_slot: Arc<Mutex<Option<Subscription>>> = Arc::new(Mutex::new(None));
+        type SubSlot = Arc<Mutex<Option<(Subscription, Arc<SubEntry>)>>>;
+        let sub_slot: SubSlot = Arc::new(Mutex::new(None));
         let sub_slot_cb = sub_slot.clone();
         let entry = test_entry(
             &backend,
             Weak::new(),
             99,
             Callback::PreTick(Box::new(move || {
-                if let Some(sub) = sub_slot_cb.lock().unwrap().as_ref() {
-                    sub.entry.mark_restored();
+                if let Some((sub, entry)) = sub_slot_cb.lock().unwrap().as_ref() {
+                    entry.mark_restored();
                     sub.unsubscribe().unwrap();
                 }
             })),
         );
-        *sub_slot.lock().unwrap() = Some(Subscription {
-            entry: entry.clone(),
-        });
+        *sub_slot.lock().unwrap() = Some((Subscription::new(entry.clone()), entry.clone()));
         let guard = entry.enter_callback().unwrap();
         entry.invoke(0.0);
         drop(guard);

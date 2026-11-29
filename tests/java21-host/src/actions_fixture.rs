@@ -318,7 +318,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
         events.lock().unwrap().clear();
 
         // A second mc-bridge copy must fail ownership before retransforming and wiping active hooks.
-        let other_copy = unsafe { crate::session::Bridge::connect() }.unwrap();
+        let other_copy = unsafe { crate::api::session::Bridge::connect() }.unwrap();
         assert!(matches!(
             other_copy.set_tick_scale(2.0),
             Err(crate::error::BridgeError::UnsupportedEnvironment { .. })
@@ -469,9 +469,9 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
 
         // Retry timer reset after a failed game-thread dispatch without clobbering a new owner.
         {
-            let sa = unsafe { crate::session::Bridge::connect() }.unwrap();
-            let sb = unsafe { crate::session::Bridge::connect() }.unwrap();
-            let closed_dispatcher = Arc::new(crate::dispatch::Dispatcher::default());
+            let sa = unsafe { crate::api::session::Bridge::connect() }.unwrap();
+            let sb = unsafe { crate::api::session::Bridge::connect() }.unwrap();
+            let closed_dispatcher = Arc::new(crate::runtime::dispatch::Dispatcher::default());
             closed_dispatcher.release(&sa.backend).unwrap();
             let members = sa.members_arc().unwrap();
 
@@ -486,7 +486,11 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
                 Err(crate::error::BridgeError::Cancelled)
             ));
             // A failed Tick timer reset must not leave Fov patched in the registry.
-            assert!(crate::bytecode::lock_registry().classes.is_empty());
+            assert!(
+                crate::runtime::hooks::bytecode::lock_registry()
+                    .classes
+                    .is_empty()
+            );
             assert_eq!(sb.tick_scale().unwrap(), 2.0);
             sa.timing_hooks
                 .release(

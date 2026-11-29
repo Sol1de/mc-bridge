@@ -1,9 +1,12 @@
 use crate::{
     BridgeError, Result,
-    environment::{fsig, jstr, load_class, map_local_jni_error, msig},
-    hooks::{InterceptKind, ObserveKind, SubEntry, native_observe},
-    packets::native_intercept,
-    session::{Backend, map_jvm_error},
+    runtime::{
+        assets,
+        backend::{Backend, map_jvm_error},
+        hooks::registry::{InterceptKind, ObserveKind, SubEntry, native_observe},
+        packets::state::native_intercept,
+        probe::{fsig, jstr, load_class, map_local_jni_error, msig},
+    },
 };
 use jvm_link::{
     JvmtiCapabilities, JvmtiSession,
@@ -113,8 +116,7 @@ impl ClassRegistry {
             if self.native_users > 0 && self.native_enabled {
                 return Ok(());
             }
-            let hooks_cls =
-                bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
+            let hooks_cls = bootstrap_class(env, HOOKS_STATE, assets::MC_BRIDGE_HOOKS)?;
             if self.native_users == 0 {
                 let observe = unsafe {
                     NativeMethod::from_raw_parts(
@@ -165,8 +167,7 @@ impl ClassRegistry {
             return Ok(());
         }
         if self.native_users == 1 {
-            let hooks_cls =
-                bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
+            let hooks_cls = bootstrap_class(env, HOOKS_STATE, assets::MC_BRIDGE_HOOKS)?;
             self.native_enabled = false;
             let idle = env
                 .call_static_method(
@@ -336,7 +337,7 @@ fn copy_token() -> i64 {
 /// Claims (`owned`) or releases the game-wide hook classes for this copy; `false` when another
 /// copy owns them. Java checks and writes under one lock, so two copies cannot both claim.
 fn claim_hooks(env: &mut Env<'_>, owned: bool) -> Result<bool> {
-    let class = bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
+    let class = bootstrap_class(env, HOOKS_STATE, assets::MC_BRIDGE_HOOKS)?;
     let result = env
         .call_static_method(
             &class,
@@ -466,17 +467,9 @@ pub(crate) fn release_timing_binding(
 fn rewrite_bytes(env: &mut Env<'_>, original: &[u8], specs: &[String]) -> Result<Vec<u8>> {
     // Nested classes first: reading BridgeTransform's build field links it, which needs them.
     // They carry no build field; BridgeTransform's check covers them.
-    let (advice, _) = load_or_define(
-        env,
-        TRANSFORM_ADVICE,
-        include_bytes!("BridgeTransform$HookAdvice.class"),
-    )?;
-    let (spec_cls, _) = load_or_define(
-        env,
-        TRANSFORM_SPEC,
-        include_bytes!("BridgeTransform$Spec.class"),
-    )?;
-    let transform = bootstrap_class(env, TRANSFORM, include_bytes!("BridgeTransform.class"))?;
+    let (advice, _) = load_or_define(env, TRANSFORM_ADVICE, assets::BRIDGE_TRANSFORM_HOOK_ADVICE)?;
+    let (spec_cls, _) = load_or_define(env, TRANSFORM_SPEC, assets::BRIDGE_TRANSFORM_SPEC)?;
+    let transform = bootstrap_class(env, TRANSFORM, assets::BRIDGE_TRANSFORM)?;
     let result = (|| {
         let bytes = env.byte_array_from_slice(original)?;
         let spec_array = env.new_object_array(
@@ -511,11 +504,11 @@ fn rewrite_bytes(env: &mut Env<'_>, original: &[u8], specs: &[String]) -> Result
 static HELPERS_BUILD: LazyLock<String> = LazyLock::new(|| {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for bytes in [
-        &include_bytes!("McBridgeHooks.class")[..],
-        include_bytes!("McBridgeTiming.class"),
-        include_bytes!("BridgeTransform.class"),
-        include_bytes!("BridgeTransform$HookAdvice.class"),
-        include_bytes!("BridgeTransform$Spec.class"),
+        assets::MC_BRIDGE_HOOKS,
+        assets::MC_BRIDGE_TIMING,
+        assets::BRIDGE_TRANSFORM,
+        assets::BRIDGE_TRANSFORM_HOOK_ADVICE,
+        assets::BRIDGE_TRANSFORM_SPEC,
     ] {
         for &byte in bytes {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
