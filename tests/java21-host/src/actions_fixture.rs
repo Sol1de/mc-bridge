@@ -193,6 +193,8 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkTiming(
         session.disconnect().unwrap();
         assert!(matches!(session.user(), Err(BridgeError::Disconnected)));
         assert_eq!(advance(1), 10.0);
+        // The last tick-scale owner leaving restores the vanilla timer.
+        assert_eq!(other.tick_scale().unwrap(), 1.0);
         assert_eq!(other.camera().unwrap().unwrap().fov_degrees, 82.5);
         other.disconnect().unwrap();
         let title_session = unsafe { Bridge::connect() }.unwrap();

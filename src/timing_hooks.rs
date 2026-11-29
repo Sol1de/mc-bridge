@@ -2,15 +2,20 @@ use crate::{
     BridgeError, Result,
     bytecode::{HookKey, acquire_timing_binding, bootstrap_class, release_timing_binding},
     environment::{fsig, jstr, map_local_jni_error, msig},
+    mapped::Mapped,
     members::MemberCache,
     session::{Backend, describe_throwable},
 };
 use jvm_link::jni::{
     Env,
     objects::{JClass, JObject, JThrowable},
+    signature::Primitive,
 };
 use std::{ffi::CStr, sync::Mutex};
 
+pub(crate) const BASE_TICK_RATE: f32 = 20.0;
+pub(crate) const BASE_MS_PER_TICK: f32 = 1000.0 / BASE_TICK_RATE;
+pub(crate) const MS_PER_TICK: &str = "minecraft.delta_tracker_timer.ms_per_tick";
 const STATE: &CStr = c"java/lang/McBridgeTiming";
 static TIMING_LOCK: Mutex<()> = Mutex::new(());
 
@@ -160,6 +165,18 @@ impl TimingHooks {
                     let owner = members.class(env, owner)?;
                     let state = state_for(env, &state_class, &owner, c"get")?;
                     if owners(env, &state)? <= 1 {
+                        if let TimingHook::Tick = hook {
+                            // The timer keeps the slower of itself and the level rate, so the
+                            // vanilla interval alone restores vanilla speed.
+                            let mut game = Mapped { env, members };
+                            let client = game.client()?;
+                            let timer = game.field_object(&client, "minecraft.client.timer")?;
+                            game.write_fields(
+                                &timer,
+                                Primitive::Float,
+                                [(MS_PER_TICK, BASE_MS_PER_TICK.into())],
+                            )?;
+                        }
                         env.call_method(
                             &state,
                             jstr(c"deactivate"),

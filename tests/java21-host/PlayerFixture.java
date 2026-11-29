@@ -715,13 +715,16 @@ final class PlayerFixture {
                     if (INSTANCE.rightClickDelay != 4 || INSTANCE.missTime != 7
                             || INSTANCE.options.keyAttack.clickCount != (inWorld ? 2 : 1)
                             || INSTANCE.options.gamma().get() != 3.0
-                            || INSTANCE.__TIMER__.milliseconds() != 25.0f) {
+                            // The disconnected session restored the vanilla timer.
+                            || INSTANCE.__TIMER__.milliseconds() != 50.0f) {
                         throw new AssertionError("client action state");
                     }
                     if (inWorld) {
                         float interval = Math.max(INSTANCE.__TIMER__.milliseconds(),
                                 1000.0f / INSTANCE.level.tickRateManager().tickrate());
-                        if (1000.0f / interval != 40.0f || INSTANCE.gameMode.attacked != INSTANCE.level.target
+                        // The level keeps the session's 40 tps, but the vanilla timer wins.
+                        if (INSTANCE.level.tickRateManager().tickrate() != 40.0f || 1000.0f / interval != 20.0f
+                                || INSTANCE.gameMode.attacked != INSTANCE.level.target
                                 || INSTANCE.player.swings != 3 || !INSTANCE.gameMode.usedOnBlock) {
                             throw new AssertionError("attack or effective tick interval");
                         }

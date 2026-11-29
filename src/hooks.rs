@@ -828,6 +828,8 @@ pub(crate) extern "system" fn native_observe(
         if subs.is_empty() {
             return;
         }
+        // Game state is shared by every subscriber, so a successful check is reused.
+        let mut checked: Option<bool> = None;
         for sub in subs {
             if !sub.is_active() {
                 continue;
@@ -839,35 +841,10 @@ pub(crate) extern "system" fn native_observe(
             let Ok(_op_guard) = sub.lifecycle.admit() else {
                 continue;
             };
-            let should_run = backend.with_env(|env| {
-                Ok((|| {
-                    let mut game = Mapped {
-                        env,
-                        members: &members,
-                    };
-                    let client = game.client()?;
-                    if !game.on_game_thread(&client)? {
-                        return Ok(false);
-                    }
-                    if kind != ObserveKind::Tick {
-                        let level = game.field_object(&client, "minecraft.client.level")?;
-                        let player = game.field_object(&client, "minecraft.client.player")?;
-                        if level.is_null() || player.is_null() {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })())
-            });
-            let deliver = match should_run {
-                Ok(Ok(true)) => true,
-                Ok(Ok(false)) => false,
-                Ok(Err(err)) | Err(err) => {
-                    sub.push_error(err);
-                    false
-                }
-            };
-            if !deliver {
+            if checked.is_none() {
+                checked = should_deliver(&sub, &backend, &members, kind);
+            }
+            if checked != Some(true) {
                 continue;
             }
             let Some(_cb_guard) = sub.enter_callback() else {
@@ -876,6 +853,39 @@ pub(crate) extern "system" fn native_observe(
             sub.invoke(partial);
         }
     }));
+}
+
+/// Returns `None` after reporting a failed check to `sub`, so the next subscriber retries it.
+fn should_deliver(
+    sub: &SubEntry,
+    backend: &Backend,
+    members: &MemberCache,
+    kind: ObserveKind,
+) -> Option<bool> {
+    let should_run = backend.with_env(|env| {
+        Ok((|| {
+            let mut game = Mapped { env, members };
+            let client = game.client()?;
+            if !game.on_game_thread(&client)? {
+                return Ok(false);
+            }
+            if kind != ObserveKind::Tick {
+                let level = game.field_object(&client, "minecraft.client.level")?;
+                let player = game.field_object(&client, "minecraft.client.player")?;
+                if level.is_null() || player.is_null() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })())
+    });
+    match should_run {
+        Ok(Ok(deliver)) => Some(deliver),
+        Ok(Err(err)) | Err(err) => {
+            sub.push_error(err);
+            None
+        }
+    }
 }
 
 fn panic_message(payload: Box<dyn Any + Send>) -> String {
@@ -892,6 +902,39 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
 mod tests {
     use super::*;
 
+    fn fake_backend() -> Arc<Backend> {
+        Arc::new(Backend::Fake(
+            crate::session::tests::FakeBackend::new_for_tests(),
+        ))
+    }
+
+    fn test_entry(
+        backend: &Arc<Backend>,
+        hooks: Weak<SessionHooks>,
+        generation: i64,
+        callback: Callback,
+    ) -> Arc<SubEntry> {
+        Arc::new(SubEntry {
+            active: AtomicBool::new(true),
+            targets: Mutex::new(vec![(generation, HookTarget::Observe(ObserveKind::Tick))]),
+            packet_kinds: Vec::new(),
+            lifecycle: Arc::new(LifecycleControl::fake_for_tests()),
+            backend: Arc::downgrade(backend),
+            members: Weak::new(),
+            packets: None,
+            hooks,
+            callback: Mutex::new(callback),
+            errors: Mutex::new(VecDeque::new()),
+            state: Mutex::new(SubState {
+                in_flight: 0,
+                in_callback: false,
+                running_thread: None,
+                restored: false,
+            }),
+            idle: Condvar::new(),
+        })
+    }
+
     #[test]
     fn subscription_types_are_send_and_sync() {
         fn check<T: Send + Sync>() {}
@@ -902,30 +945,8 @@ mod tests {
 
     #[test]
     fn error_queue_is_bounded_and_fifo() {
-        let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
-        let backend = Arc::new(Backend::Fake(
-            crate::session::tests::FakeBackend::new_for_tests(),
-        ));
-        let members = Weak::new();
-        let entry = Arc::new(SubEntry {
-            active: AtomicBool::new(true),
-            targets: Mutex::new(vec![(1, HookTarget::Observe(ObserveKind::Tick))]),
-            packet_kinds: Vec::new(),
-            lifecycle,
-            backend: Arc::downgrade(&backend),
-            members,
-            packets: None,
-            hooks: Weak::new(),
-            callback: Mutex::new(Callback::PreTick(Box::new(|| {}))),
-            errors: Mutex::new(VecDeque::new()),
-            state: Mutex::new(SubState {
-                in_flight: 0,
-                in_callback: false,
-                running_thread: None,
-                restored: false,
-            }),
-            idle: Condvar::new(),
-        });
+        let backend = fake_backend();
+        let entry = test_entry(&backend, Weak::new(), 1, Callback::PreTick(Box::new(|| {})));
         for i in 0..20 {
             entry.push_error(BridgeError::Jvm {
                 message: format!("err-{i}"),
@@ -944,36 +965,20 @@ mod tests {
 
     #[test]
     fn self_unsubscribe_does_not_deadlock_while_in_flight() {
-        let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
-        let backend = Arc::new(Backend::Fake(
-            crate::session::tests::FakeBackend::new_for_tests(),
-        ));
+        let backend = fake_backend();
         let sub_slot: Arc<Mutex<Option<Subscription>>> = Arc::new(Mutex::new(None));
         let sub_slot_cb = sub_slot.clone();
-        let entry = Arc::new(SubEntry {
-            active: AtomicBool::new(true),
-            targets: Mutex::new(vec![(99, HookTarget::Observe(ObserveKind::PreTick))]),
-            packet_kinds: Vec::new(),
-            lifecycle,
-            backend: Arc::downgrade(&backend),
-            members: Weak::new(),
-            packets: None,
-            hooks: Weak::new(),
-            callback: Mutex::new(Callback::PreTick(Box::new(move || {
+        let entry = test_entry(
+            &backend,
+            Weak::new(),
+            99,
+            Callback::PreTick(Box::new(move || {
                 if let Some(sub) = sub_slot_cb.lock().unwrap().as_ref() {
                     sub.entry.mark_restored();
                     sub.unsubscribe().unwrap();
                 }
-            }))),
-            errors: Mutex::new(VecDeque::new()),
-            state: Mutex::new(SubState {
-                in_flight: 0,
-                in_callback: false,
-                running_thread: None,
-                restored: false,
-            }),
-            idle: Condvar::new(),
-        });
+            })),
+        );
         *sub_slot.lock().unwrap() = Some(Subscription {
             entry: entry.clone(),
         });
@@ -985,30 +990,14 @@ mod tests {
 
     #[test]
     fn reentrant_callback_is_rejected_and_recorded() {
-        let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
-        let backend = Arc::new(Backend::Fake(
-            crate::session::tests::FakeBackend::new_for_tests(),
-        ));
+        let backend = fake_backend();
         let hooks = Arc::new(SessionHooks::default());
-        let entry = Arc::new(SubEntry {
-            active: AtomicBool::new(true),
-            targets: Mutex::new(vec![(100, HookTarget::Observe(ObserveKind::Tick))]),
-            packet_kinds: Vec::new(),
-            lifecycle,
-            backend: Arc::downgrade(&backend),
-            members: Weak::new(),
-            packets: None,
-            hooks: Arc::downgrade(&hooks),
-            callback: Mutex::new(Callback::PreTick(Box::new(|| {}))),
-            errors: Mutex::new(VecDeque::new()),
-            state: Mutex::new(SubState {
-                in_flight: 0,
-                in_callback: false,
-                running_thread: None,
-                restored: false,
-            }),
-            idle: Condvar::new(),
-        });
+        let entry = test_entry(
+            &backend,
+            Arc::downgrade(&hooks),
+            100,
+            Callback::PreTick(Box::new(|| {})),
+        );
         hooks.state.lock().unwrap().subs.push(entry.clone());
 
         let outer = entry.enter_callback().expect("first entry succeeds");
@@ -1024,30 +1013,14 @@ mod tests {
 
     #[test]
     fn release_preserves_unrestored_subscriptions_when_with_env_fails() {
-        let lifecycle = Arc::new(LifecycleControl::fake_for_tests());
-        let backend = Arc::new(Backend::Fake(
-            crate::session::tests::FakeBackend::new_for_tests(),
-        ));
+        let backend = fake_backend();
         let hooks = Arc::new(SessionHooks::default());
-        let entry = Arc::new(SubEntry {
-            active: AtomicBool::new(true),
-            targets: Mutex::new(vec![(101, HookTarget::Observe(ObserveKind::Tick))]),
-            packet_kinds: Vec::new(),
-            lifecycle,
-            backend: Arc::downgrade(&backend),
-            members: Weak::new(),
-            packets: None,
-            hooks: Arc::downgrade(&hooks),
-            callback: Mutex::new(Callback::PreTick(Box::new(|| {}))),
-            errors: Mutex::new(VecDeque::new()),
-            state: Mutex::new(SubState {
-                in_flight: 0,
-                in_callback: false,
-                running_thread: None,
-                restored: false,
-            }),
-            idle: Condvar::new(),
-        });
+        let entry = test_entry(
+            &backend,
+            Arc::downgrade(&hooks),
+            101,
+            Callback::PreTick(Box::new(|| {})),
+        );
         {
             let mut state = hooks.state.lock().unwrap();
             state.native_acquired = true;

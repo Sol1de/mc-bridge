@@ -686,6 +686,32 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
         assert_eq!(session.state(), session::SessionState::Disconnected);
         session.disconnect().expect("idempotent disconnect");
 
+        // 1b. A task the blocked Render thread never starts times out with GameThreadUnavailable
+        //     and does not run once the thread frees up.
+        let timed = Arc::new(unsafe { session::Bridge::connect() }.expect("connect timeout"));
+        let entered_t = Arc::new(Barrier::new(2));
+        let release_t = Arc::new(Barrier::new(2));
+        let (s_t, b_entered_t, b_release_t) = (timed.clone(), entered_t.clone(), release_t.clone());
+        let blocker = std::thread::spawn(move || {
+            s_t.run_on_game_thread(move || {
+                b_entered_t.wait();
+                b_release_t.wait();
+            })
+        });
+        entered_t.wait();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_cb = ran.clone();
+        assert_eq!(
+            timed.run_on_game_thread(move || ran_cb.store(true, std::sync::atomic::Ordering::SeqCst)),
+            Err(BridgeError::GameThreadUnavailable)
+        );
+        release_t.wait();
+        assert_eq!(blocker.join().expect("blocker panicked"), Ok(()));
+        // The single-threaded Render executor is FIFO, so the stale task has run by now.
+        assert_eq!(timed.run_on_game_thread(|| 1_i32), Ok(1));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        timed.disconnect().expect("disconnect after timeout");
+
         // 2. Normal disconnect drains a short in-flight task to completion.
         let session2 =
             Arc::new(unsafe { session::Bridge::connect() }.expect("connect disconnect 2"));

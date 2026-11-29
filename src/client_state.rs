@@ -2,7 +2,7 @@ use crate::{
     BridgeError, Result, Rotation, Session, Vec3,
     environment::{fsig, jstr, map_local_jni_error, msig},
     mapped::Mapped,
-    timing_hooks::TimingHook,
+    timing_hooks::{BASE_MS_PER_TICK, BASE_TICK_RATE, MS_PER_TICK, TimingHook},
 };
 use jvm_link::jni::{
     objects::{JObject, JValue},
@@ -43,9 +43,6 @@ pub struct GameOptions {
 }
 
 const VOID: ReturnType = ReturnType::Primitive(Primitive::Void);
-const BASE_TICK_RATE: f32 = 20.0;
-const BASE_MS_PER_TICK: f32 = 1000.0 / BASE_TICK_RATE;
-const MS_PER_TICK: &str = "minecraft.delta_tracker_timer.ms_per_tick";
 const RIGHT_CLICK_DELAY: &str = "minecraft.client.right_click_delay";
 const MISS_TIME: &str = "minecraft.client.miss_time";
 
