@@ -87,6 +87,14 @@ impl ClassRegistry {
         self.native_users == 0 && self.classes.is_empty()
     }
 
+    /// Hands the hooks back to other copies once this copy holds nothing. Best effort: a failed
+    /// release only keeps other copies out until this copy's next release.
+    fn release_owner_if_idle(&self, env: &mut Env<'_>) {
+        if self.is_idle() {
+            let _ = claim_hooks(env, false);
+        }
+    }
+
     fn find_class_index(&self, env: &mut Env<'_>, owner: &JClass<'_>) -> Result<Option<usize>> {
         for (idx, entry) in self.classes.iter().enumerate() {
             if env
@@ -101,7 +109,10 @@ impl ClassRegistry {
 
     pub(crate) fn acquire_native_user(&mut self, env: &mut Env<'_>) -> Result<()> {
         check_owner(env)?;
-        if self.native_users == 0 || !self.native_enabled {
+        let enabled = (|| {
+            if self.native_users > 0 && self.native_enabled {
+                return Ok(());
+            }
             let hooks_cls =
                 bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
             if self.native_users == 0 {
@@ -139,8 +150,12 @@ impl ClassRegistry {
             }
             env.delete_local_ref(hooks_cls);
             self.native_enabled = true;
+            Ok(())
+        })();
+        if enabled.is_err() {
+            self.release_owner_if_idle(env);
         }
-        set_hooks_owner(env, true);
+        enabled?;
         self.native_users += 1;
         Ok(())
     }
@@ -175,9 +190,7 @@ impl ClassRegistry {
             unreg?;
         }
         self.native_users -= 1;
-        if self.is_idle() {
-            set_hooks_owner(env, false);
-        }
+        self.release_owner_if_idle(env);
         Ok(())
     }
 
@@ -204,9 +217,7 @@ impl ClassRegistry {
             close_res?;
             let removed = self.classes.swap_remove(idx);
             drop(removed.class);
-            if self.is_idle() {
-                set_hooks_owner(env, false);
-            }
+            self.release_owner_if_idle(env);
             return Ok(true);
         }
 
@@ -224,7 +235,6 @@ impl ClassRegistry {
         let close_res = jvmti.close().map_err(map_jvm_error);
         res?;
         close_res?;
-        set_hooks_owner(env, true);
         Ok(false)
     }
 
@@ -311,36 +321,29 @@ fn copy_token() -> i64 {
     std::ptr::addr_of!(REGISTRY) as i64
 }
 
-/// Reads, or writes `value` to, the token of the copy that owns the game-wide hook classes.
-fn hooks_owner(env: &mut Env<'_>, value: Option<i64>) -> Result<i64> {
+/// Claims (`owned`) or releases the game-wide hook classes for this copy; `false` when another
+/// copy owns them. Java checks and writes under one lock, so two copies cannot both claim.
+fn claim_hooks(env: &mut Env<'_>, owned: bool) -> Result<bool> {
     let class = bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
-    let (field, sig) = (jstr(c"owner"), fsig("J"));
-    let result = match value {
-        Some(value) => env
-            .set_static_field(&class, field, sig.field_signature(), value.into())
-            .map(|()| value),
-        None => env
-            .get_static_field(&class, field, sig.field_signature())
-            .and_then(|value| value.j()),
-    }
-    .map_err(|e| map_local_jni_error(env, e));
+    let result = env
+        .call_static_method(
+            &class,
+            jstr(c"claim"),
+            msig("(JZ)Z").method_signature(),
+            &[copy_token().into(), owned.into()],
+        )
+        .and_then(|value| value.z())
+        .map_err(|e| map_local_jni_error(env, e));
     env.delete_local_ref(class);
     result
 }
 
-/// Records or clears this copy as the hook owner. Best effort: callers run it after the registry
-/// already changed, and a failed write only weakens the multi-copy check.
-fn set_hooks_owner(env: &mut Env<'_>, owned: bool) {
-    let _ = hooks_owner(env, Some(if owned { copy_token() } else { 0 }));
-}
-
-/// Fails when another mc-bridge copy in this game owns the hooks: its registry would overwrite
-/// this copy's rewritten classes and native entry points.
+/// Claims the hooks for this copy, failing when another mc-bridge copy in this game owns them:
+/// its registry would overwrite this copy's rewritten classes and native entry points.
 pub(crate) fn check_owner(env: &mut Env<'_>) -> Result<()> {
-    match hooks_owner(env, None)? {
-        0 => Ok(()),
-        owner if owner == copy_token() => Ok(()),
-        _ => Err(BridgeError::UnsupportedEnvironment {
+    match claim_hooks(env, true)? {
+        true => Ok(()),
+        false => Err(BridgeError::UnsupportedEnvironment {
             detected: None,
             reason: "another mc-bridge library in this game owns the hooks; disconnect it first"
                 .into(),
@@ -389,6 +392,7 @@ pub(crate) fn acquire_timing_binding(
         if created {
             let removed = registry.classes.swap_remove(c_idx);
             drop(removed.class);
+            registry.release_owner_if_idle(env);
         } else if let Some(b) = registry.classes[c_idx]
             .bindings
             .iter_mut()

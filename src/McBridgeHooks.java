@@ -25,6 +25,13 @@ public final class McBridgeHooks {
         if (depth != null && depth[0] > 0) depth[0]--;
     }
 
+    // Claims (owned) or releases the hooks for token in one step; false when another copy owns them.
+    static synchronized boolean claim(long token, boolean owned) {
+        if (owner != 0 && owner != token) return false;
+        owner = owned ? token : 0;
+        return true;
+    }
+
     static void enable() {
         synchronized (GATE) {
             registered = true;

@@ -13,6 +13,7 @@ use jvm_link::jni::{
     objects::{JClass, JObject, JThrowable},
     signature::Primitive,
 };
+use mc_mappings::ResolvedMember;
 use std::{ffi::CStr, sync::Mutex};
 
 pub(crate) const BASE_TICK_RATE: f32 = 20.0;
@@ -35,6 +36,21 @@ impl TimingHook {
         }
     }
 
+    fn method(self, members: &MemberCache) -> Result<ResolvedMember<'static>> {
+        members
+            .selection()
+            .method(&self.symbol().parse().expect("catalog method"))
+            .map_err(|source| BridgeError::Mapping {
+                symbol: self.symbol().into(),
+                source,
+            })
+    }
+
+    /// The class this hook rewrites; its timing state is keyed by it.
+    fn owner<'local>(self, env: &mut Env<'local>, members: &MemberCache) -> Result<JClass<'local>> {
+        members.class_by_runtime_name(env, self.method(members)?.owner)
+    }
+
     fn hook_key(self) -> HookKey {
         match self {
             Self::Tick => HookKey::TimingTick,
@@ -51,7 +67,7 @@ impl TimingHooks {
         if !self.0.lock().unwrap_or_else(|error| error.into_inner())[TimingHook::Tick as usize] {
             return Ok(());
         }
-        let owner = members.class(env, "minecraft.client")?;
+        let owner = TimingHook::Tick.owner(env, members)?;
         let class = env
             .find_class(jstr(STATE))
             .map_err(|error| map_local_jni_error(env, error))?;
@@ -87,13 +103,7 @@ impl TimingHooks {
             .unwrap_or_else(|error| error.into_inner());
         let mut owned = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let owned = &mut owned[hook as usize];
-        let method = members
-            .selection()
-            .method(&hook.symbol().parse().expect("catalog method"))
-            .map_err(|source| BridgeError::Mapping {
-                symbol: hook.symbol().into(),
-                source,
-            })?;
+        let method = hook.method(members)?;
         let owner = members.class_by_runtime_name(env, method.owner)?;
         if *owned {
             // The first acquire defined and build-checked the class; skip that on every read.
@@ -165,11 +175,7 @@ impl TimingHooks {
                     if !*owned {
                         continue;
                     }
-                    let owner = match hook {
-                        TimingHook::Tick => "minecraft.client",
-                        TimingHook::Fov => "minecraft.game_renderer",
-                    };
-                    let owner = members.class(env, owner)?;
+                    let owner = hook.owner(env, members)?;
                     let state = state_for(env, &state_class, &owner, c"get")?;
                     if owners(env, &state)? <= 1 {
                         if let TimingHook::Tick = hook {
