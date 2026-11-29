@@ -476,6 +476,7 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
             let members = sa.members_arc().unwrap();
 
             sa.set_tick_scale(2.0).unwrap();
+            sa.camera().unwrap().unwrap();
             assert!(matches!(
                 sa.timing_hooks.release(
                     &sa.backend,
@@ -484,6 +485,8 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
                 ),
                 Err(crate::error::BridgeError::Cancelled)
             ));
+            // A failed Tick timer reset must not leave Fov patched in the registry.
+            assert!(crate::bytecode::lock_registry().classes.is_empty());
             assert_eq!(sb.tick_scale().unwrap(), 2.0);
             sa.timing_hooks
                 .release(

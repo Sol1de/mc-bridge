@@ -179,31 +179,37 @@ impl TimingHooks {
         members: &MemberCache,
         on_game_thread: Option<(&Arc<Dispatcher>, &Arc<Backend>, &Arc<MemberCache>)>,
     ) -> Result<()> {
+        let mut first_error = None;
         if self
             .0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .reset_timer_pending
         {
-            match on_game_thread {
+            let retry_res = match on_game_thread {
                 Some((dispatcher, backend_arc, members_arc)) => {
                     dispatcher.run_internal(backend_arc, members_arc, |env, members, client| {
                         reset_timer_if_unowned(env, members, client)
-                    })?;
+                    })
                 }
-                None => {
-                    backend.with_env(|env| {
+                None => backend
+                    .with_env(|env| {
                         Ok((|| {
                             let client = Mapped { env, members }.client()?;
                             reset_timer_if_unowned(env, members, &client)
                         })())
-                    })??;
+                    })
+                    .and_then(|res| res),
+            };
+            match retry_res {
+                Ok(()) => {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .reset_timer_pending = false;
                 }
+                Err(error) => first_error = Some(error),
             }
-            self.0
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .reset_timer_pending = false;
         }
 
         for hook in [TimingHook::Tick, TimingHook::Fov] {
@@ -216,37 +222,46 @@ impl TimingHooks {
                 if !state_guard.owned[hook as usize] {
                     continue;
                 }
-                let done = backend.with_env(|env| {
-                    Ok((|| {
-                        let state_class =
-                            bootstrap_class(env, STATE, include_bytes!("McBridgeTiming.class"))?;
-                        let owner = hook.owner(env, members)?;
-                        let state = state_for(env, &state_class, &owner, c"get")?;
-                        if owners(env, &state)? > 1 {
-                            change_owners(env, &state, -1)?;
-                            return Ok(true);
-                        }
-                        env.call_method(
-                            &state,
-                            jstr(c"deactivate"),
-                            msig("()V").method_signature(),
-                            &[],
-                        )
-                        .map_err(|error| map_local_jni_error(env, error))?;
-                        if let TimingHook::Tick = hook {
-                            if on_game_thread.is_some() {
-                                // Drop timing locks before waiting on the game thread.
-                                return Ok(false);
+                let done = match backend
+                    .with_env(|env| {
+                        Ok((|| {
+                            let state_class =
+                                bootstrap_class(env, STATE, include_bytes!("McBridgeTiming.class"))?;
+                            let owner = hook.owner(env, members)?;
+                            let state = state_for(env, &state_class, &owner, c"get")?;
+                            if owners(env, &state)? > 1 {
+                                change_owners(env, &state, -1)?;
+                                return Ok(true);
                             }
-                            let mut game = Mapped { env, members };
-                            let client = game.client()?;
-                            reset_timer(&mut game, &client)?;
-                        }
-                        release_timing_binding(backend, env, &owner, hook.hook_key())?;
-                        remove_state(env, &state_class, &owner)?;
-                        Ok(true)
-                    })())
-                })??;
+                            env.call_method(
+                                &state,
+                                jstr(c"deactivate"),
+                                msig("()V").method_signature(),
+                                &[],
+                            )
+                            .map_err(|error| map_local_jni_error(env, error))?;
+                            if let TimingHook::Tick = hook {
+                                if on_game_thread.is_some() {
+                                    // Drop timing locks before waiting on the game thread.
+                                    return Ok(false);
+                                }
+                                let mut game = Mapped { env, members };
+                                let client = game.client()?;
+                                reset_timer(&mut game, &client)?;
+                            }
+                            release_timing_binding(backend, env, &owner, hook.hook_key())?;
+                            remove_state(env, &state_class, &owner)?;
+                            Ok(true)
+                        })())
+                    })
+                    .and_then(|res| res)
+                {
+                    Ok(done) => done,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                };
                 if done {
                     state_guard.owned[hook as usize] = false;
                 } else {
@@ -265,29 +280,40 @@ impl TimingHooks {
                     .unwrap_or_else(|error| error.into_inner());
                 let mut state_guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
                 if state_guard.owned[hook as usize] {
-                    backend.with_env(|env| {
-                        Ok((|| {
-                            let state_class = bootstrap_class(
-                                env,
-                                STATE,
-                                include_bytes!("McBridgeTiming.class"),
-                            )?;
-                            let owner = hook.owner(env, members)?;
-                            release_timing_binding(backend, env, &owner, hook.hook_key())?;
-                            remove_state(env, &state_class, &owner)?;
-                            Ok(())
-                        })())
-                    })??;
-                    state_guard.owned[hook as usize] = false;
-                    // Retry timer reset on a later disconnect if the game thread timed out.
-                    if reset_res.is_err() {
-                        state_guard.reset_timer_pending = true;
+                    match backend
+                        .with_env(|env| {
+                            Ok((|| {
+                                let state_class = bootstrap_class(
+                                    env,
+                                    STATE,
+                                    include_bytes!("McBridgeTiming.class"),
+                                )?;
+                                let owner = hook.owner(env, members)?;
+                                release_timing_binding(backend, env, &owner, hook.hook_key())?;
+                                remove_state(env, &state_class, &owner)?;
+                                Ok(())
+                            })())
+                        })
+                        .and_then(|res| res)
+                    {
+                        Ok(()) => {
+                            state_guard.owned[hook as usize] = false;
+                            // Retry timer reset on a later disconnect if the game thread timed out.
+                            if reset_res.is_err() {
+                                state_guard.reset_timer_pending = true;
+                            }
+                        }
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                        }
                     }
                 }
-                reset_res?;
+                if let Err(error) = reset_res {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
