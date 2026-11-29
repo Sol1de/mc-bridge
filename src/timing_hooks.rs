@@ -1,6 +1,8 @@
 use crate::{
     BridgeError, Result,
-    bytecode::{HookKey, acquire_timing_binding, bootstrap_class, release_timing_binding},
+    bytecode::{
+        HookKey, acquire_timing_binding, bootstrap_class, check_owner, release_timing_binding,
+    },
     environment::{fsig, jstr, map_local_jni_error, msig},
     mapped::Mapped,
     members::MemberCache,
@@ -93,12 +95,17 @@ impl TimingHooks {
                 source,
             })?;
         let owner = members.class_by_runtime_name(env, method.owner)?;
+        if *owned {
+            // The first acquire defined and build-checked the class; skip that on every read.
+            let state_class = env
+                .find_class(jstr(STATE))
+                .map_err(|error| map_local_jni_error(env, error))?;
+            return state_for(env, &state_class, &owner, c"get");
+        }
         let state_class = bootstrap_class(env, STATE, include_bytes!("McBridgeTiming.class"))?;
         let state = state_for(env, &state_class, &owner, c"get")?;
-        if *owned {
-            return Ok(state);
-        }
         if !state.is_null() {
+            check_owner(env)?;
             if owners(env, &state)? == 0 {
                 return Err(BridgeError::Jvm {
                     message: "timing hook cleanup is pending".into(),

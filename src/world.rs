@@ -260,7 +260,7 @@ impl Session {
 
     /// Snapshots every tracked entity, including the local player and entities outside the view.
     pub fn entities(&self) -> Result<Option<Vec<EntitySnapshot>>> {
-        let legacy = self.environment().minecraft_version == "1.21";
+        let legacy = self.legacy_profile();
         self.with_world(move |game, _, level, player, cache| {
             let all = game.call_object(level, "minecraft.client_level.entities_for_rendering")?;
             let player_id = game.call_int(player, "minecraft.entity.get_id")?;
@@ -291,7 +291,7 @@ impl Session {
 
     /// Resolves an entity handle on the game thread. Returns `None` after removal or a world change.
     pub fn entity(&self, handle: EntityHandle) -> Result<Option<EntitySnapshot>> {
-        let legacy = self.environment().minecraft_version == "1.21";
+        let legacy = self.legacy_profile();
         self.with_world(move |game, _, level, player, cache| {
             {
                 let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
@@ -434,7 +434,7 @@ impl Session {
     }
 
     pub fn tab(&self) -> Result<Option<Vec<TabEntry>>> {
-        let legacy = self.environment().minecraft_version == "1.21";
+        let legacy = self.legacy_profile();
         self.with_world(move |game, client, _, _, _| {
             let connection = game.call_object(client, "minecraft.client.get_connection")?;
             if connection.is_null() {

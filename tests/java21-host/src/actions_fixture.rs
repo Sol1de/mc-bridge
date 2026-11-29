@@ -507,8 +507,52 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkSubscriptions(
             .unwrap();
         call_stage(0);
         assert_eq!(count3.load(Ordering::SeqCst), 1);
+
+        // 9. Hooks owned by another mc-bridge copy block new rewrites; the failed subscribe rolls
+        // back (new GameRenderer entry dropped, Minecraft guard binding detached) and the tick
+        // hook keeps working.
+        let hooks_owner = |value: Option<i64>| -> i64 {
+            connection
+                .with_env(|env| {
+                    let cls = env.find_class(jni_str!("java/lang/McBridgeHooks"))?;
+                    if let Some(value) = value {
+                        env.set_static_field(&cls, jni_str!("owner"), jni_sig!("J"), value.into())?;
+                    }
+                    Ok(env
+                        .get_static_field(&cls, jni_str!("owner"), jni_sig!("J"))?
+                        .j()?)
+                })
+                .unwrap()
+        };
+        let token = hooks_owner(None);
+        assert_ne!(token, 0);
+        hooks_owner(Some(token ^ 1));
+        assert!(matches!(
+            session3.subscribe_frames(|_| {}),
+            Err(BridgeError::UnsupportedEnvironment { .. })
+        ));
+        let blocked = unsafe { Bridge::connect() }.unwrap();
+        assert!(matches!(
+            blocked.subscribe_ticks(|_| {}),
+            Err(BridgeError::UnsupportedEnvironment { .. })
+        ));
+        blocked.disconnect().unwrap();
+        assert_eq!(hooks_owner(Some(token)), token);
+        let frames3 = Arc::new(AtomicUsize::new(0));
+        let frames3_cb = frames3.clone();
+        let frame_sub3 = session3
+            .subscribe_frames(move |_| {
+                frames3_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        call_stage(1);
+        assert_eq!(count3.load(Ordering::SeqCst), 2);
+        assert_eq!(frames3.load(Ordering::SeqCst), 1);
+        frame_sub3.unsubscribe().unwrap();
         sub3.unsubscribe().unwrap();
         session3.disconnect().unwrap();
+        // The last hook leaving frees the hooks for other copies.
+        assert_eq!(hooks_owner(None), 0);
 
         drop(client_global);
         drop(executor_global);
@@ -1245,31 +1289,43 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkPackets(
         assert!(matches!(session.user(), Err(BridgeError::Disconnected)));
         // Held packet was delivered on disconnect and method restored.
         drop(sub2);
-        connection
-            .with_env(|env| {
-                let cls = env.new_local_ref(&client_global)?;
-                let cls = env.cast_local::<JClass>(cls)?;
-                let exec = env.new_local_ref(&executor_global)?;
-                env.call_static_method(
-                    &cls,
-                    jni_str!("runPacketStage"),
-                    jni_sig!("(Ljava/util/concurrent/ExecutorService;IZ)V"),
-                    &[(&exec).into(), 7i32.into(), legacy.into()],
-                )?;
-                let s = env
-                    .call_static_method(
+        // Runs a packet stage and reads the trace without going through a session.
+        let stage_trace = |stage: i32| -> String {
+            connection
+                .with_env(|env| {
+                    let cls = env.new_local_ref(&client_global)?;
+                    let cls = env.cast_local::<JClass>(cls)?;
+                    let exec = env.new_local_ref(&executor_global)?;
+                    env.call_static_method(
                         &cls,
-                        jni_str!("takeHookTraceOn"),
-                        jni_sig!("(Ljava/util/concurrent/ExecutorService;)Ljava/lang/String;"),
-                        &[(&exec).into()],
-                    )?
-                    .l()?;
-                let s = env.cast_local::<jni::objects::JString>(s)?;
-                let trace = s.try_to_string(env)?;
-                assert_eq!(trace, "body:send:4:0:false,body:send:4:0:false");
-                Ok(())
-            })
+                        jni_str!("runPacketStage"),
+                        jni_sig!("(Ljava/util/concurrent/ExecutorService;IZ)V"),
+                        &[(&exec).into(), stage.into(), legacy.into()],
+                    )?;
+                    let s = env
+                        .call_static_method(
+                            &cls,
+                            jni_str!("takeHookTraceOn"),
+                            jni_sig!("(Ljava/util/concurrent/ExecutorService;)Ljava/lang/String;"),
+                            &[(&exec).into()],
+                        )?
+                        .l()?;
+                    let s = env.cast_local::<jni::objects::JString>(s)?;
+                    Ok(s.try_to_string(env)?)
+                })
+                .unwrap()
+        };
+        assert_eq!(stage_trace(7), "body:send:4:0:false,body:send:4:0:false");
+
+        // 11. Dropping a session without disconnect still delivers its held packets.
+        let dropped = unsafe { Bridge::connect() }.unwrap();
+        let sub3 = dropped
+            .subscribe_packets(&[PacketKind::MovePlayer], |_| PacketDecision::Hold)
             .unwrap();
+        assert_eq!(stage_trace(7), "");
+        drop(dropped);
+        drop(sub3);
+        assert_eq!(stage_trace(7), "body:send:4:0:false,body:send:4:0:false");
 
         drop(client_global);
         drop(executor_global);

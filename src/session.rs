@@ -506,6 +506,11 @@ impl Drop for Session {
         self.dispatcher.close();
         let resources = std::mem::take(&mut lifecycle.resources);
         drop(lifecycle);
+        // Like disconnect, deliver held packets before discard_all drops them.
+        if let Some(members) = &self.context.members {
+            let _ =
+                release_all_on_disconnect(&self.packets, &self.dispatcher, &self.backend, members);
+        }
         let mut guard = InitGuard {
             backend: &self.backend,
             resources,

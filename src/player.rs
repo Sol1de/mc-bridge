@@ -103,7 +103,7 @@ pub struct PlayerSnapshot {
 impl Session {
     /// Reads a single owned snapshot of the local player, or `None` outside a world.
     pub fn player(&self) -> Result<Option<PlayerSnapshot>> {
-        let legacy_profile = self.environment().minecraft_version == "1.21";
+        let legacy_profile = self.legacy_profile();
         self.with_world(move |game, client, _, player, cache| {
             let controller = game.field_object(client, "minecraft.client.game_mode")?;
             if controller.is_null() {
@@ -248,6 +248,11 @@ impl Session {
             )?;
             Ok(())
         })
+    }
+
+    /// Minecraft 1.21 ships the authlib whose `GameProfile` uses `getName`/`getId` accessors.
+    pub(crate) fn legacy_profile(&self) -> bool {
+        self.environment().minecraft_version == "1.21"
     }
 
     pub(crate) fn with_player<T: Send + 'static>(

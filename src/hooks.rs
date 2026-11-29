@@ -736,21 +736,22 @@ impl Session {
                 entry.deactivate();
                 // Drop newly-created classes and detach bindings from un-applied existing classes
                 // so remove_subscription only retransforms classes that were actually patched.
-                for c_idx in (0..registry.classes.len()).rev() {
-                    if !applied_classes.contains(&c_idx) {
-                        if c_idx >= initial_classes {
-                            let removed = registry.classes.swap_remove(c_idx);
-                            drop(removed.class);
-                        } else {
-                            for binding in &mut registry.classes[c_idx].bindings {
-                                binding.subs.retain(|s| !Arc::ptr_eq(s, &entry));
-                            }
-                            registry.classes[c_idx]
-                                .bindings
-                                .retain(|b| b.timing_owners > 0 || !b.subs.is_empty());
-                        }
+                let mut c_idx = 0;
+                registry.classes.retain_mut(|class| {
+                    let (applied, created) =
+                        (applied_classes.contains(&c_idx), c_idx >= initial_classes);
+                    c_idx += 1;
+                    if applied || created {
+                        return applied;
                     }
-                }
+                    for binding in &mut class.bindings {
+                        binding.subs.retain(|s| !Arc::ptr_eq(s, &entry));
+                    }
+                    class
+                        .bindings
+                        .retain(|b| b.timing_owners > 0 || !b.subs.is_empty());
+                    true
+                });
                 let _ = registry.remove_subscription(&backend, env, &entry);
                 return Err(err);
             }

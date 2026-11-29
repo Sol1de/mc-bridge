@@ -38,7 +38,7 @@ const KEYS: [(Key, &str); 11] = [
     (Key::Drop, "minecraft.options.key_drop"),
     (Key::SwapOffhand, "minecraft.options.key_swap_offhand"),
 ];
-const HOTBAR_SLOTS: u8 = 9;
+pub(crate) const HOTBAR_SLOTS: u8 = 9;
 const GLFW_KEY_RANGES: &[std::ops::RangeInclusive<i32>] = &[
     32..=32,
     39..=39,

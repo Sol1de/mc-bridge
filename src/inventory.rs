@@ -170,7 +170,7 @@ const INT: JavaType = JavaType::Primitive(Primitive::Int);
 const VOID: ReturnType = ReturnType::Primitive(Primitive::Void);
 
 fn validate_hotbar_slot(slot: u8) -> Result<()> {
-    if slot > 8 {
+    if slot >= crate::input::HOTBAR_SLOTS {
         return Err(BridgeError::invalid(
             "slot",
             "hotbar slot must be between 0 and 8",
