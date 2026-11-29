@@ -305,7 +305,13 @@ pub extern "system" fn Java_HookHost_verifyObserveArtifact(
     profile: sys::jstring,
     loader: sys::jobject,
 ) -> sys::jboolean {
-    use crate::{hooks::verify_hooks_install_restore, members::MemberCache, session::Backend};
+    use crate::{
+        bytecode::{acquire_timing_binding, lock_registry, release_timing_binding},
+        error::BridgeError,
+        hooks::{HookTarget, InterceptKind, ObserveKind},
+        members::MemberCache,
+        session::Backend,
+    };
 
     let result = std::panic::catch_unwind(|| {
         let backend = Backend::Jvm(unsafe { Connection::connect_existing() }.unwrap());
@@ -326,7 +332,80 @@ pub extern "system" fn Java_HookHost_verifyObserveArtifact(
                 let loader_global = env.new_global_ref(&loader)?;
                 let _ = loader.into_raw();
                 let members = MemberCache::new(selection, loader_global);
-                let res = verify_hooks_install_restore(&backend, env, &members);
+
+                let mut targets = vec![
+                    HookTarget::Observe(ObserveKind::PreTick),
+                    HookTarget::Observe(ObserveKind::Tick),
+                    HookTarget::Observe(ObserveKind::Frame),
+                    HookTarget::FrameTickGuard,
+                    HookTarget::Intercept(InterceptKind::EntityMotion),
+                    HookTarget::Intercept(InterceptKind::TeleportEntity),
+                    HookTarget::Intercept(InterceptKind::MoveEntity),
+                    HookTarget::Intercept(InterceptKind::MovePlayerSend),
+                ];
+                if members.is_symbol_in_version(InterceptKind::EntityPositionSync.symbol()) {
+                    targets.push(HookTarget::Intercept(InterceptKind::EntityPositionSync));
+                }
+
+                let res = (|| -> crate::error::Result<()> {
+                    lock_registry().acquire_native_user(env)?;
+                    let mut installed = Vec::new();
+                    let install_res = (|| -> crate::error::Result<()> {
+                        for target in targets {
+                            let symbol = target.symbol();
+                            let method = members
+                                .selection()
+                                .method(&symbol.parse().expect("catalog method"))
+                                .map_err(|source| BridgeError::Mapping {
+                                    symbol: symbol.into(),
+                                    source,
+                                })?;
+                            let owner = members.class_by_runtime_name(env, method.owner)?;
+                            let extra1 = target.extra1();
+                            let bind_res = acquire_timing_binding(
+                                &backend,
+                                env,
+                                &owner,
+                                method.owner,
+                                target.hook_key(),
+                                method.runtime_name,
+                                &method.descriptor,
+                                &extra1,
+                                "",
+                            );
+                            env.delete_local_ref(owner);
+                            bind_res?;
+                            installed.push((method.owner, target.hook_key()));
+                        }
+                        Ok(())
+                    })();
+                    let mut cleanup_err = None;
+                    for (owner_name, key) in installed {
+                        let step =
+                            members
+                                .class_by_runtime_name(env, owner_name)
+                                .and_then(|owner| {
+                                    let res = release_timing_binding(&backend, env, &owner, key);
+                                    env.delete_local_ref(owner);
+                                    res
+                                });
+                        if let Err(err) = step
+                            && cleanup_err.is_none()
+                        {
+                            cleanup_err = Some(err);
+                        }
+                    }
+                    if let Err(err) = lock_registry().release_native_user(env)
+                        && cleanup_err.is_none()
+                    {
+                        cleanup_err = Some(err);
+                    }
+                    install_res?;
+                    if let Some(err) = cleanup_err {
+                        return Err(err);
+                    }
+                    Ok(())
+                })();
                 members.destroy_in_env(env);
                 Ok(res)
             })

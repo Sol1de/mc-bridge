@@ -623,7 +623,7 @@ final class PlayerFixture {
                 public final User user = new User();
                 public ClientPacketListener getConnection() { onGameThread(); return connection; }
                 public User getUser() { onGameThread(); return user; }
-                public final MultiPlayerGameMode gameMode = new MultiPlayerGameMode();
+                public MultiPlayerGameMode gameMode = new MultiPlayerGameMode();
                 public final MouseHandler mouseHandler = new MouseHandler();
                 public final Options options = new Options();
                 public final DeltaTracker.Timer __TIMER__ = new DeltaTracker.Timer(20.0f);
@@ -842,6 +842,14 @@ final class PlayerFixture {
                             // Disconnect to null listener.
                             INSTANCE.connection = null;
                         }
+                        case 11 -> {
+                            // Null gameMode while level and player are still set.
+                            INSTANCE.gameMode = null;
+                        }
+                        case 12 -> {
+                            INSTANCE.gameMode = new MultiPlayerGameMode();
+                            INSTANCE.connection = new ClientPacketListener();
+                        }
                         default -> throw new AssertionError("unknown packet stage " + stage);
                     }
                 }
@@ -990,6 +998,16 @@ final class PlayerFixture {
                     Minecraft.onGameThread();
                     if (player.swings != 0) throw new AssertionError("swing preceded attack");
                     attacked = target;
+                }
+                public InteractionResult useItem(Player player, InteractionHand hand) {
+                    Minecraft.onGameThread();
+                    var conn = Minecraft.getInstance().getConnection();
+                    if (conn != null) {
+                        conn.send(new net.minecraft.network.protocol.game.ServerboundMovePlayerPacket(
+                                player.getX(), player.getY(), player.getZ(),
+                                player.getYRot(), player.getXRot(), player.onGround(), true, true));
+                    }
+                    return new InteractionResult();
                 }
                 public InteractionResult useItemOn(LocalPlayer player, InteractionHand hand, BlockHitResult hit) {
                     Minecraft.onGameThread();

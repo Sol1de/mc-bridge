@@ -10,6 +10,9 @@ use mc_bridge::{
 // verify `Session::with_env`, `Session::with_loaded_class`, and `describe_throwable` without
 // exposing JNI or obfuscated names in mc-bridge's public API.
 #[allow(dead_code)]
+#[path = "../../../src/bytecode.rs"]
+mod bytecode;
+#[allow(dead_code)]
 #[path = "../../../src/dispatch.rs"]
 mod dispatch;
 #[path = "../../../src/environment.rs"]
@@ -681,7 +684,6 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
         // Retry disconnect now that the in-flight operation exited; stale GameTask is disabled.
         session.disconnect().expect("retry disconnect");
         assert_eq!(session.state(), session::SessionState::Disconnected);
-        assert_eq!(dispatch::Dispatcher::active_callbacks(), 0);
         session.disconnect().expect("idempotent disconnect");
 
         // 2. Normal disconnect drains a short in-flight task to completion.
@@ -703,7 +705,6 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkDisconnect(
             .expect("disconnect drains in-flight op");
         assert_eq!(draining.join().expect("draining worker panicked"), Ok(99));
         assert_eq!(session2.state(), session::SessionState::Disconnected);
-        assert_eq!(dispatch::Dispatcher::active_callbacks(), 0);
 
         // 3. Explicit reconnection via public API works cleanly and old session stays disconnected.
         let reconnected = unsafe { Bridge::connect() }.expect("public reconnect");

@@ -1,7 +1,7 @@
 use crate::{
     BridgeError, Result,
+    bytecode::{HookKey, acquire_timing_binding, bootstrap_class, release_timing_binding},
     environment::{fsig, jstr, map_local_jni_error, msig},
-    hooks::{HookKey, acquire_timing_binding, bootstrap_class, release_timing_binding},
     members::MemberCache,
     session::{Backend, describe_throwable},
 };
@@ -105,6 +105,7 @@ impl TimingHooks {
         }
 
         let state = state_for(env, &state_class, &owner, c"add")?;
+        let mut bound = false;
         let result = (|| {
             let (level_name, level_desc) = match hook {
                 TimingHook::Tick => configure_tick(env, members, &state)?,
@@ -121,12 +122,16 @@ impl TimingHooks {
                 &level_name,
                 &level_desc,
             )?;
+            bound = true;
             change_owners(env, &state, 1)?;
             *owned = true;
             Ok(())
         })();
         if result.is_err() && !*owned {
-            remove_state(env, &state_class, &owner)?;
+            if bound {
+                let _ = release_timing_binding(backend, env, &owner, hook.hook_key());
+            }
+            let _ = remove_state(env, &state_class, &owner);
         }
         result.map(|()| state)
     }

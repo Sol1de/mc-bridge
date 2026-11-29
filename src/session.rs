@@ -157,7 +157,7 @@ impl LifecycleControl {
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn fake_for_tests() -> Self {
         Self {
             lifecycle: Mutex::new(Lifecycle {

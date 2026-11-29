@@ -37,7 +37,6 @@ pub(crate) struct ExpectedField {
 }
 
 impl ExpectedField {
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) const fn instance(ty: JavaType) -> Self {
         Self {
             is_static: false,
@@ -45,7 +44,6 @@ impl ExpectedField {
         }
     }
 
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) const fn static_field(ty: JavaType) -> Self {
         Self {
             is_static: true,
@@ -63,7 +61,6 @@ pub(crate) struct ExpectedMethod<'a> {
 }
 
 impl<'a> ExpectedMethod<'a> {
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) const fn instance(args: &'a [JavaType], ret: ReturnType) -> Self {
         Self {
             is_static: false,
@@ -72,7 +69,6 @@ impl<'a> ExpectedMethod<'a> {
         }
     }
 
-    #[allow(dead_code)] // Used by upcoming domain operations and technical host tests.
     pub(crate) const fn static_method(args: &'a [JavaType], ret: ReturnType) -> Self {
         Self {
             is_static: true,
@@ -102,7 +98,6 @@ pub(crate) struct ResolvedField {
     pub(crate) owner_runtime: &'static str,
     pub(crate) handle: FieldHandle,
     pub(crate) ty: JavaType,
-    pub(crate) descriptor: String,
 }
 
 impl ResolvedField {
@@ -138,7 +133,6 @@ pub(crate) struct ResolvedMethod {
     pub(crate) handle: MethodHandle,
     pub(crate) args: Vec<JavaType>,
     pub(crate) ret: ReturnType,
-    pub(crate) descriptor: String,
 }
 
 impl ResolvedMethod {
@@ -201,17 +195,13 @@ pub(crate) fn unpack_packet_degrees(packed: i8) -> f32 {
 }
 
 pub(crate) fn classify_fall_distance(member: &ResolvedMember<'_>) -> Result<FallDistanceType> {
-    classify_fall_distance_parts(member.is_static, &member.descriptor)
-}
-
-fn classify_fall_distance_parts(is_static: bool, descriptor: &str) -> Result<FallDistanceType> {
-    if is_static {
+    if member.is_static {
         return Err(signature_mismatch(
             SYM_ENTITY_FALL_DISTANCE,
             "expected instance field, resolved static field",
         ));
     }
-    match descriptor {
+    match member.descriptor.as_str() {
         "F" => Ok(FallDistanceType::Float),
         "D" => Ok(FallDistanceType::Double),
         _ => Err(signature_mismatch(
@@ -225,15 +215,7 @@ pub(crate) fn classify_get_fov(
     selection: Selection<'_>,
     member: &ResolvedMember<'_>,
 ) -> Result<FovReturnType> {
-    classify_get_fov_parts(selection, member.is_static, &member.descriptor)
-}
-
-fn classify_get_fov_parts(
-    selection: Selection<'_>,
-    is_static: bool,
-    descriptor: &str,
-) -> Result<FovReturnType> {
-    if is_static {
+    if member.is_static {
         return Err(signature_mismatch(
             SYM_GAME_RENDERER_GET_FOV,
             "expected instance method, resolved static method",
@@ -242,9 +224,9 @@ fn classify_get_fov_parts(
     let camera_runtime = resolve_class_mapping(selection, SYM_CAMERA)?;
     let expected_double = format!("(L{camera_runtime};FZ)D");
     let expected_float = format!("(L{camera_runtime};FZ)F");
-    if descriptor == expected_double {
+    if member.descriptor == expected_double {
         Ok(FovReturnType::Double)
-    } else if descriptor == expected_float {
+    } else if member.descriptor == expected_float {
         Ok(FovReturnType::Float)
     } else {
         Err(signature_mismatch(
@@ -258,15 +240,7 @@ pub(crate) fn classify_cooldown_percent(
     selection: Selection<'_>,
     member: &ResolvedMember<'_>,
 ) -> Result<CooldownPercentArg> {
-    classify_cooldown_percent_parts(selection, member.is_static, &member.descriptor)
-}
-
-fn classify_cooldown_percent_parts(
-    selection: Selection<'_>,
-    is_static: bool,
-    descriptor: &str,
-) -> Result<CooldownPercentArg> {
-    if is_static {
+    if member.is_static {
         return Err(signature_mismatch(
             SYM_ITEM_COOLDOWNS_GET_PERCENT,
             "expected instance method, resolved static method",
@@ -276,9 +250,9 @@ fn classify_cooldown_percent_parts(
     let item_stack_runtime = resolve_class_mapping(selection, SYM_ITEM_STACK)?;
     let expected_item = format!("(L{item_runtime};F)F");
     let expected_item_stack = format!("(L{item_stack_runtime};F)F");
-    if descriptor == expected_item {
+    if member.descriptor == expected_item {
         Ok(CooldownPercentArg::Item)
-    } else if descriptor == expected_item_stack {
+    } else if member.descriptor == expected_item_stack {
         Ok(CooldownPercentArg::ItemStack)
     } else {
         Err(signature_mismatch(
@@ -292,21 +266,13 @@ pub(crate) fn classify_move_entity_rot(
     symbol: &str,
     member: &ResolvedMember<'_>,
 ) -> Result<MoveEntityRotType> {
-    classify_move_entity_rot_parts(symbol, member.is_static, &member.descriptor)
-}
-
-fn classify_move_entity_rot_parts(
-    symbol: &str,
-    is_static: bool,
-    descriptor: &str,
-) -> Result<MoveEntityRotType> {
-    if is_static {
+    if member.is_static {
         return Err(signature_mismatch(
             symbol,
             "expected instance method, resolved static method",
         ));
     }
-    match descriptor {
+    match member.descriptor.as_str() {
         "()B" => Ok(MoveEntityRotType::Byte),
         "()F" => Ok(MoveEntityRotType::Float),
         _ => Err(signature_mismatch(
@@ -324,6 +290,8 @@ struct CacheState {
     classes: HashMap<String, Global<JClass<'static>>>,
     fields: HashMap<String, Arc<ResolvedField>>,
     methods: HashMap<String, Arc<ResolvedMethod>>,
+    cooldown_arg: Option<CooldownPercentArg>,
+    scancodes: HashMap<i32, Option<i32>>,
 }
 
 /// Session- and classloader-scoped cache of Java `Class<?>` globals and JNI member IDs.
@@ -348,8 +316,33 @@ impl MemberCache {
                 classes: HashMap::new(),
                 fields: HashMap::new(),
                 methods: HashMap::new(),
+                cooldown_arg: None,
+                scancodes: HashMap::new(),
             }),
         }
+    }
+
+    pub(crate) fn cached_scancode_key(
+        &self,
+        scancode: i32,
+        resolve: impl FnOnce() -> Result<Option<i32>>,
+    ) -> Result<Option<i32>> {
+        {
+            let state = self.lock();
+            if state.destroyed {
+                return Err(BridgeError::Disconnected);
+            }
+            if let Some(&token) = state.scancodes.get(&scancode) {
+                return Ok(token);
+            }
+        }
+        let token = resolve()?;
+        let mut state = self.lock();
+        if state.destroyed {
+            return Err(BridgeError::Disconnected);
+        }
+        state.scancodes.insert(scancode, token);
+        Ok(token)
     }
 
     pub(crate) fn selection(&self) -> Selection<'static> {
@@ -385,6 +378,8 @@ impl MemberCache {
             state.destroyed = true;
             state.fields.clear();
             state.methods.clear();
+            state.cooldown_arg = None;
+            state.scancodes.clear();
             (
                 std::mem::take(&mut state.classes),
                 state.class_loader.take(),
@@ -593,7 +588,6 @@ impl MemberCache {
             owner_runtime: member.owner,
             handle,
             ty,
-            descriptor: member.descriptor.clone(),
         });
 
         let mut state = self.lock();
@@ -668,7 +662,6 @@ impl MemberCache {
             handle,
             args: sig.args().to_vec(),
             ret: sig.ret(),
-            descriptor: member.descriptor.clone(),
         });
 
         let mut state = self.lock();
@@ -683,14 +676,26 @@ impl MemberCache {
     }
 
     /// Reads `minecraft.entity.fall_distance` (`float` in 1.21, `double` in 1.21.11) as `f64`.
-    #[allow(dead_code)] // Used by player snapshot operations and technical host tests.
     pub(crate) fn read_entity_fall_distance(
         &self,
         env: &mut Env<'_>,
         entity: &JObject<'_>,
     ) -> Result<f64> {
         let (resolved, kind) = if let Some(cached) = self.cached_field(SYM_ENTITY_FALL_DISTANCE)? {
-            let kind = classify_fall_distance_parts(cached.is_static(), &cached.descriptor)?;
+            let kind = match cached.ty {
+                JavaType::Primitive(Primitive::Float) if !cached.is_static() => {
+                    FallDistanceType::Float
+                }
+                JavaType::Primitive(Primitive::Double) if !cached.is_static() => {
+                    FallDistanceType::Double
+                }
+                _ => {
+                    return Err(signature_mismatch(
+                        SYM_ENTITY_FALL_DISTANCE,
+                        "expected instance float (F) or double (D) field",
+                    ));
+                }
+            };
             (cached, kind)
         } else {
             let member = resolve_field_mapping(self.selection, SYM_ENTITY_FALL_DISTANCE)?;
@@ -720,7 +725,6 @@ impl MemberCache {
     }
 
     /// Calls `minecraft.game_renderer.get_fov` (returns `double` in 1.21, `float` in 1.21.11) as `f32`.
-    #[allow(dead_code)] // Used by camera operations and technical host tests.
     pub(crate) fn call_game_renderer_get_fov(
         &self,
         env: &mut Env<'_>,
@@ -731,8 +735,20 @@ impl MemberCache {
     ) -> Result<f32> {
         let (resolved, kind) =
             if let Some(cached) = self.cached_method(SYM_GAME_RENDERER_GET_FOV)? {
-                let kind =
-                    classify_get_fov_parts(self.selection, cached.is_static(), &cached.descriptor)?;
+                let kind = match cached.ret {
+                    ReturnType::Primitive(Primitive::Double) if !cached.is_static() => {
+                        FovReturnType::Double
+                    }
+                    ReturnType::Primitive(Primitive::Float) if !cached.is_static() => {
+                        FovReturnType::Float
+                    }
+                    _ => {
+                        return Err(signature_mismatch(
+                            SYM_GAME_RENDERER_GET_FOV,
+                            "expected (Camera, float, boolean) -> double|float method descriptor",
+                        ));
+                    }
+                };
                 (cached, kind)
             } else {
                 let member = resolve_method_mapping(self.selection, SYM_GAME_RENDERER_GET_FOV)?;
@@ -773,7 +789,6 @@ impl MemberCache {
 
     /// Calls `minecraft.item_cooldowns.get_cooldown_percent` (`(Item, float)` in 1.21,
     /// `(ItemStack, float)` in 1.21.11) starting from an `ItemStack` object.
-    #[allow(dead_code)] // Used by cooldown operations and technical host tests.
     pub(crate) fn call_item_cooldown_percent(
         &self,
         env: &mut Env<'_>,
@@ -782,26 +797,41 @@ impl MemberCache {
         partial_tick: f32,
     ) -> Result<f32> {
         let ret_ty = ReturnType::Primitive(Primitive::Float);
-        let (resolved, arg_kind) = if let Some(cached) =
-            self.cached_method(SYM_ITEM_COOLDOWNS_GET_PERCENT)?
-        {
-            let kind = classify_cooldown_percent_parts(
-                self.selection,
-                cached.is_static(),
-                &cached.descriptor,
-            )?;
-            (cached, kind)
-        } else {
-            let member = resolve_method_mapping(self.selection, SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
-            let kind = classify_cooldown_percent(self.selection, &member)?;
-            const ARGS: [JavaType; 2] = [JavaType::Object, JavaType::Primitive(Primitive::Float)];
-            let resolved = self.resolve_method_from_mapping(
-                env,
-                SYM_ITEM_COOLDOWNS_GET_PERCENT,
-                member,
-                Some(ExpectedMethod::instance(&ARGS, ret_ty)),
-            )?;
-            (resolved, kind)
+        let (resolved, arg_kind) = {
+            let cached = {
+                let state = self.lock();
+                if state.destroyed {
+                    return Err(BridgeError::Disconnected);
+                }
+                state
+                    .methods
+                    .get(SYM_ITEM_COOLDOWNS_GET_PERCENT)
+                    .cloned()
+                    .map(|method| (method, state.cooldown_arg))
+            };
+            if let Some((cached, Some(kind))) = cached {
+                (cached, kind)
+            } else if let Some((cached, None)) = cached {
+                let member =
+                    resolve_method_mapping(self.selection, SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
+                let kind = classify_cooldown_percent(self.selection, &member)?;
+                self.lock().cooldown_arg = Some(kind);
+                (cached, kind)
+            } else {
+                let member =
+                    resolve_method_mapping(self.selection, SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
+                let kind = classify_cooldown_percent(self.selection, &member)?;
+                const ARGS: [JavaType; 2] =
+                    [JavaType::Object, JavaType::Primitive(Primitive::Float)];
+                let resolved = self.resolve_method_from_mapping(
+                    env,
+                    SYM_ITEM_COOLDOWNS_GET_PERCENT,
+                    member,
+                    Some(ExpectedMethod::instance(&ARGS, ret_ty)),
+                )?;
+                self.lock().cooldown_arg = Some(kind);
+                (resolved, kind)
+            }
         };
         let cooldown_id = resolved.instance_id(SYM_ITEM_COOLDOWNS_GET_PERCENT)?;
 
@@ -867,8 +897,20 @@ impl MemberCache {
         symbol: &str,
     ) -> Result<f32> {
         let (resolved, kind) = if let Some(cached) = self.cached_method(symbol)? {
-            let kind =
-                classify_move_entity_rot_parts(symbol, cached.is_static(), &cached.descriptor)?;
+            let kind = match cached.ret {
+                ReturnType::Primitive(Primitive::Byte) if !cached.is_static() => {
+                    MoveEntityRotType::Byte
+                }
+                ReturnType::Primitive(Primitive::Float) if !cached.is_static() => {
+                    MoveEntityRotType::Float
+                }
+                _ => {
+                    return Err(signature_mismatch(
+                        symbol,
+                        "expected () -> byte|float method descriptor",
+                    ));
+                }
+            };
             (cached, kind)
         } else {
             let member = resolve_method_mapping(self.selection, symbol)?;

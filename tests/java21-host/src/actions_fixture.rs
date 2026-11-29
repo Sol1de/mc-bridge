@@ -1023,6 +1023,213 @@ pub unsafe extern "system" fn Java_PlayerFixture_checkPackets(
         assert!(reenter_err.to_string().contains("re-entrant"));
         reenter_sub.unsubscribe().unwrap();
 
+        // 9c. Re-entrant world/player reads inside a MovePlayer callback triggered by use_item()
+        // must not deadlock on world_cache.
+        let s_use = session.clone();
+        let use_cb_seen = Arc::new(AtomicUsize::new(0));
+        let use_cb_seen_clone = use_cb_seen.clone();
+        let use_sub = session
+            .subscribe_packets(&[PacketKind::MovePlayer], move |_| {
+                let player = s_use.player().unwrap().expect("player inside callback");
+                let world = s_use.world().unwrap().expect("world inside callback");
+                assert_eq!(player.entity.entity_id, 57);
+                assert_eq!(world.dimension, "minecraft:overworld");
+                use_cb_seen_clone.fetch_add(1, Ordering::SeqCst);
+                PacketDecision::Pass
+            })
+            .unwrap();
+        assert_eq!(session.use_item(Hand::Main).unwrap(), Some(()));
+        assert_eq!(use_cb_seen.load(Ordering::SeqCst), 1);
+        let _ = take_trace(&session);
+        use_sub.unsubscribe().unwrap();
+
+        // 9d. Two concurrent sessions: releasing/disconnecting one session must not replay the
+        // packet into another observing session; dual-Hold handles both release orders and
+        // preserves arrival order across transferred packets.
+        let observer = unsafe { Bridge::connect() }.unwrap();
+        let observer_seen = Arc::new(AtomicUsize::new(0));
+        let observer_seen_cb = observer_seen.clone();
+        let obs_sub = observer
+            .subscribe_packets(&[PacketKind::MovePlayer], move |_| {
+                observer_seen_cb.fetch_add(1, Ordering::SeqCst);
+                PacketDecision::Pass
+            })
+            .unwrap();
+        let holder = unsafe { Bridge::connect() }.unwrap();
+        let hold_sub = holder
+            .subscribe_packets(&[PacketKind::MovePlayer], |_| PacketDecision::Hold)
+            .unwrap();
+        call_pkt(7);
+        assert_eq!(observer_seen.load(Ordering::SeqCst), 1);
+        assert_eq!(take_trace(&session), "");
+        holder.disconnect().unwrap();
+        drop(hold_sub);
+        assert_eq!(take_trace(&session), "body:send:4:0:false");
+        assert_eq!(
+            observer_seen.load(Ordering::SeqCst),
+            1,
+            "replayed packet from disconnecting session must not re-enter observer"
+        );
+        obs_sub.unsubscribe().unwrap();
+
+        // Dual-Hold forward release (first holder releases first) + arrival order preservation:
+        // P1 (x=4) held by both A and B; P2 (x=8) held only by B. When A releases P1, B must
+        // deliver P1 before P2.
+        let holder_a = unsafe { Bridge::connect() }.unwrap();
+        let sub_ha = holder_a
+            .subscribe_packets(&[PacketKind::MovePlayer], |ev| match ev {
+                PacketEvent::MovePlayer {
+                    position: Some(pos),
+                    ..
+                } if (pos.x - 4.0).abs() < 0.01 => PacketDecision::Hold,
+                _ => PacketDecision::Pass,
+            })
+            .unwrap();
+        let sub_hb = observer
+            .subscribe_packets(&[PacketKind::MovePlayer], |_| PacketDecision::Hold)
+            .unwrap();
+        call_pkt(7); // x=4: dual-held by holder_a and observer
+        call_pkt(8); // x=8: held only by observer
+        assert_eq!(take_trace(&session), "");
+        holder_a.release_held(PacketKind::MovePlayer).unwrap();
+        assert_eq!(take_trace(&session), "");
+        observer.release_held(PacketKind::MovePlayer).unwrap();
+        assert_eq!(
+            take_trace(&session),
+            "body:send:4:0:false,body:send:8:0:false"
+        );
+
+        // Dual-Hold reverse release: second holder releases first, then first holder releases
+        // -> packet delivers immediately instead of getting trapped in second holder's queue.
+        call_pkt(7); // x=4: dual-held by holder_a and observer
+        assert_eq!(take_trace(&session), "");
+        observer.release_held(PacketKind::MovePlayer).unwrap();
+        assert_eq!(take_trace(&session), "");
+        holder_a.release_held(PacketKind::MovePlayer).unwrap();
+        assert_eq!(take_trace(&session), "body:send:4:0:false");
+
+        sub_ha.unsubscribe().unwrap();
+        sub_hb.unsubscribe().unwrap();
+        holder_a.disconnect().unwrap();
+        observer.disconnect().unwrap();
+
+        // 9e. Earlier subscriber finishes and returns Pass while later subscriber triggers a
+        // nested packet via use_item(): earlier subscriber must receive the nested packet
+        // without a spurious re-entrancy error.
+        let earlier_seen = Arc::new(AtomicUsize::new(0));
+        let earlier_seen_cb = earlier_seen.clone();
+        let sub_earlier = session
+            .subscribe_packets(&[PacketKind::MovePlayer], move |_| {
+                earlier_seen_cb.fetch_add(1, Ordering::SeqCst);
+                PacketDecision::Pass
+            })
+            .unwrap();
+        let s_nested = session.clone();
+        let nested_fired = Arc::new(AtomicUsize::new(0));
+        let nested_fired_cb = nested_fired.clone();
+        let sub_later = session
+            .subscribe_packets(&[PacketKind::MovePlayer], move |_| {
+                if nested_fired_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert_eq!(s_nested.use_item(Hand::Main).unwrap(), Some(()));
+                }
+                PacketDecision::Pass
+            })
+            .unwrap();
+        call_pkt(7);
+        assert_eq!(earlier_seen.load(Ordering::SeqCst), 2);
+        assert!(sub_earlier.take_error().is_none());
+        let _ = take_trace(&session);
+        sub_later.unsubscribe().unwrap();
+        sub_earlier.unsubscribe().unwrap();
+
+        // 9f. Null gameMode / null connection while level and player are set return Ok(None).
+        call_pkt(11); // gameMode = null
+        assert_eq!(session.player().unwrap(), None);
+        assert_eq!(session.use_item(Hand::Main).unwrap(), None);
+        call_pkt(10); // connection = null
+        assert_eq!(session.send_chat("hello".to_owned()).unwrap(), None);
+        call_pkt(12); // restore gameMode and connection
+        assert!(session.player().unwrap().is_some());
+
+        // 9g. If a later subscriber calls release_held() after an earlier subscriber mutated and
+        // returned Hold, the stale Hold is rejected by epoch AND the velocity mutation is kept.
+        let sub_mut_hold = session
+            .subscribe_packets(&[PacketKind::EntityMotion], |ev| {
+                if let PacketEvent::EntityMotion { velocity, .. } = ev {
+                    *velocity = Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    };
+                }
+                PacketDecision::Hold
+            })
+            .unwrap();
+        let s_rel = session.clone();
+        let sub_rel = session
+            .subscribe_packets(&[PacketKind::EntityMotion], move |_| {
+                s_rel.release_held(PacketKind::EntityMotion).unwrap();
+                PacketDecision::Pass
+            })
+            .unwrap();
+        call_pkt(1);
+        assert_eq!(take_trace(&session), "body:motion:58:0.0,0.0,0.0");
+        sub_rel.unsubscribe().unwrap();
+        sub_mut_hold.unsubscribe().unwrap();
+
+        // 9h. A worker thread calling release_held() while P1 is queued and P2 is inside a Hold
+        // callback on the game thread must deliver P1 before P2 (arrival order preserved).
+        let p2_entered = Arc::new(Barrier::new(2));
+        let p2_release = Arc::new(Barrier::new(2));
+        let p2_entered_cb = p2_entered.clone();
+        let p2_release_cb = p2_release.clone();
+        let worker_order_step = Arc::new(AtomicUsize::new(0));
+        let worker_order_step_cb = worker_order_step.clone();
+        let sub_worker_order = session
+            .subscribe_packets(&[PacketKind::MovePlayer], move |_| {
+                if worker_order_step_cb.fetch_add(1, Ordering::SeqCst) == 1 {
+                    p2_entered_cb.wait();
+                    p2_release_cb.wait();
+                }
+                PacketDecision::Hold
+            })
+            .unwrap();
+        call_pkt(7); // P1 (x=4) queued in state.held
+        assert_eq!(take_trace(&session), "");
+        let conn_p2 = connection.clone();
+        let cg_p2 = env_global_clone(&connection, &client_global);
+        let eg_p2 = env_global_obj_clone(&connection, &executor_global);
+        let p2_thread = std::thread::spawn(move || {
+            conn_p2
+                .with_env(|env| {
+                    let cls = env.new_local_ref(&cg_p2)?;
+                    let cls = env.cast_local::<JClass>(cls)?;
+                    let exec = env.new_local_ref(&eg_p2)?;
+                    env.call_static_method(
+                        &cls,
+                        jni_str!("runPacketStage"),
+                        jni_sig!("(Ljava/util/concurrent/ExecutorService;IZ)V"),
+                        &[(&exec).into(), 8i32.into(), legacy.into()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        p2_entered.wait();
+        let s_worker = session.clone();
+        let worker_rel =
+            std::thread::spawn(move || s_worker.release_held(PacketKind::MovePlayer).unwrap());
+        // Let the worker thread queue its game-thread release task while P2 is still in callback.
+        std::thread::sleep(Duration::from_millis(30));
+        p2_release.wait();
+        p2_thread.join().unwrap();
+        worker_rel.join().unwrap();
+        assert_eq!(
+            take_trace(&session),
+            "body:send:4:0:false,body:send:8:0:false"
+        );
+        sub_worker_order.unsubscribe().unwrap();
+
         // 10. Session::disconnect() releases any remaining held packets and restores hooks.
         let sub2 = session
             .subscribe_packets(&[PacketKind::MovePlayer], |_| PacketDecision::Hold)

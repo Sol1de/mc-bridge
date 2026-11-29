@@ -315,6 +315,9 @@ impl Session {
         let (symbol, prefix_len) = chat_payload(&message)?;
         self.with_player(move |game, client, _| {
             let connection = game.call_object(client, "minecraft.client.get_connection")?;
+            if connection.is_null() {
+                return Ok(None);
+            }
             let text = game
                 .env
                 .new_string(&message[prefix_len..])
@@ -326,8 +329,9 @@ impl Session {
                 VOID,
                 &[JValue::Object(text.as_ref()).as_jni()],
             )?;
-            Ok(())
+            Ok(Some(()))
         })
+        .map(Option::flatten)
     }
 }
 

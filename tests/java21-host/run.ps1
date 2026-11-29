@@ -16,6 +16,29 @@ if ($Offline) { $buildArgs += '--offline' }
 if ($Release) { $buildArgs += '--release' }
 $profile = if ($Release) { 'release' } else { 'debug' }
 
+# Verify checked-in Java helper .class files match src/*.java.
+$srcDir = Join-Path $projectRoot 'src'
+$verifyDir = Join-Path $outputDir 'verify-java-helpers'
+if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
+New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
+& "$JavaHome\bin\javac.exe" -g:none --patch-module "java.base=$srcDir" -d $verifyDir `
+    "$srcDir\GameTask.java" "$srcDir\McBridgeHooks.java" "$srcDir\McBridgeTiming.java" "$srcDir\BridgeTransform.java"
+if ($LASTEXITCODE -ne 0) { throw 'Java helper verification compile failed' }
+$compiledClasses = Get-ChildItem -Recurse -Path $verifyDir -Filter '*.class'
+$committedClasses = Get-ChildItem -Path $srcDir -Filter '*.class'
+if ($compiledClasses.Count -ne $committedClasses.Count) {
+    throw "Committed src/*.class count ($($committedClasses.Count)) does not match compiled helpers ($($compiledClasses.Count))"
+}
+foreach ($compiled in $compiledClasses) {
+    $committed = Join-Path $srcDir $compiled.Name
+    if (-not (Test-Path $committed)) { throw "Missing committed class file: $committed" }
+    $compiledBytes = [System.IO.File]::ReadAllBytes($compiled.FullName)
+    $committedBytes = [System.IO.File]::ReadAllBytes($committed)
+    if ($compiledBytes.Length -ne $committedBytes.Length -or -not [System.Linq.Enumerable]::SequenceEqual($compiledBytes, $committedBytes)) {
+        throw "Committed $committed is out of date with its .java source; recompile with javac -g:none"
+    }
+}
+
 cargo build --manifest-path "$PSScriptRoot\Cargo.toml" --target-dir "$projectRoot\target" @buildArgs
 if ($LASTEXITCODE -ne 0) { throw 'Technical JNI adapter build failed' }
 

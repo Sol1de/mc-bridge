@@ -741,10 +741,7 @@ pub(crate) fn map_local_jni_error(env: &mut Env<'_>, error: jni::errors::Error) 
 /// Avoids adding external parser dependencies beyond `jvm-link` and `mc-mappings`.
 fn parse_version_id(bytes: &[u8]) -> std::result::Result<String, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
-    let mut parser = JsonCursor {
-        bytes: text.as_bytes(),
-        pos: 0,
-    };
+    let mut parser = JsonCursor { text, pos: 0 };
     parser.skip_ws();
     parser.expect_byte(b'{')?;
     parser.skip_ws();
@@ -784,20 +781,20 @@ fn parse_version_id(bytes: &[u8]) -> std::result::Result<String, String> {
     }
     parser.expect_byte(b'}')?;
     parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
+    if parser.pos != parser.text.len() {
         return Err("trailing tokens after JSON object".to_owned());
     }
     id.ok_or_else(|| "missing \"id\" field".to_owned())
 }
 
 struct JsonCursor<'a> {
-    bytes: &'a [u8],
+    text: &'a str,
     pos: usize,
 }
 
 impl<'a> JsonCursor<'a> {
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        self.text.as_bytes().get(self.pos).copied()
     }
 
     fn skip_ws(&mut self) {
@@ -843,7 +840,8 @@ impl<'a> JsonCursor<'a> {
                         b'u' => {
                             let code = self.parse_hex4()?;
                             let ch = if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                if self.text.as_bytes().get(self.pos..self.pos + 2) != Some(b"\\u")
+                                {
                                     return Err("unpaired UTF-16 high surrogate".to_owned());
                                 }
                                 self.pos += 2;
@@ -868,10 +866,8 @@ impl<'a> JsonCursor<'a> {
                 }
                 0x00..=0x1F => return Err("unescaped control character in JSON string".to_owned()),
                 _ => {
-                    // Valid UTF-8 was verified up front; copy full UTF-8 char.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 boundary".to_owned())?;
-                    let ch = rest
+                    // Valid UTF-8 was verified up front; copy full UTF-8 char in O(1).
+                    let ch = self.text[self.pos..]
                         .chars()
                         .next()
                         .ok_or_else(|| "unexpected EOF".to_owned())?;
@@ -885,7 +881,8 @@ impl<'a> JsonCursor<'a> {
 
     fn parse_hex4(&mut self) -> std::result::Result<u16, String> {
         let slice = self
-            .bytes
+            .text
+            .as_bytes()
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "truncated \\u escape".to_owned())?;
         let hex = std::str::from_utf8(slice).map_err(|_| "invalid \\u escape".to_owned())?;
@@ -957,7 +954,7 @@ impl<'a> JsonCursor<'a> {
     }
 
     fn expect_literal(&mut self, lit: &[u8]) -> std::result::Result<(), String> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+        if self.text.as_bytes().get(self.pos..self.pos + lit.len()) == Some(lit) {
             self.pos += lit.len();
             Ok(())
         } else {

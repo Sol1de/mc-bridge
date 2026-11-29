@@ -126,8 +126,62 @@ fn same_target(
     same
 }
 
-impl CurrentWorld {
+impl WorldCache {
     pub(crate) fn handle(
+        cache: &std::sync::Mutex<Self>,
+        game: &mut Mapped<'_, '_>,
+        entity: &JObject<'_>,
+        entity_id: i32,
+    ) -> Result<EntityHandle> {
+        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        let world = guard
+            .0
+            .as_mut()
+            .ok_or_else(|| jvm_error("world cache cleared during operation"))?;
+        world.handle(game, entity, entity_id)
+    }
+
+    fn sync(
+        cache: &std::sync::Mutex<Self>,
+        game: &mut Mapped<'_, '_>,
+        level: &JObject<'_>,
+        player: &JObject<'_>,
+    ) -> Result<Option<WorldInfo>> {
+        if level.is_null() || player.is_null() {
+            cache.lock().unwrap_or_else(|error| error.into_inner()).0 = None;
+            return Ok(None);
+        }
+        let key = game.call_object(level, "minecraft.level.dimension")?;
+        let location = game.call_object(&key, "minecraft.resource_key.location")?;
+        let dimension = game.external_object(&location, c"toString", "()Ljava/lang/String;")?;
+        let dimension = game.string(dimension)?;
+        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(world) = &guard.0
+            && same_target(game, &world.level, level)?
+            && world.info.dimension == dimension
+        {
+            return Ok(Some(world.info.clone()));
+        }
+        guard.0 = None;
+        let level_ref = game
+            .env
+            .new_weak_ref(level)
+            .map_err(|error| map_local_jni_error(game.env, error))?;
+        let info = WorldInfo {
+            dimension,
+            generation: WorldGeneration(next_identity()?),
+        };
+        guard.0 = Some(CurrentWorld {
+            level: level_ref,
+            info: info.clone(),
+            entities: HashMap::new(),
+        });
+        Ok(Some(info))
+    }
+}
+
+impl CurrentWorld {
+    fn handle(
         &mut self,
         game: &mut Mapped<'_, '_>,
         entity: &JObject<'_>,
@@ -169,7 +223,7 @@ impl Session {
             &JObject<'local>,
             &JObject<'local>,
             &JObject<'local>,
-            &mut CurrentWorld,
+            &std::sync::Mutex<WorldCache>,
         ) -> Result<T>
         + Send
         + 'static,
@@ -179,45 +233,23 @@ impl Session {
             let mut game = Mapped { env, members };
             let level = game.field_object(client, "minecraft.client.level")?;
             let player = game.field_object(client, "minecraft.client.player")?;
-            let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-            if level.is_null() || player.is_null() {
-                cache.0 = None;
+            if WorldCache::sync(&cache, &mut game, &level, &player)?.is_none() {
                 return Ok(None);
             }
-            if let Some(world) = &cache.0
-                && !same_target(&mut game, &world.level, &level)?
-            {
-                cache.0 = None;
-            }
-            let key = game.call_object(&level, "minecraft.level.dimension")?;
-            let location = game.call_object(&key, "minecraft.resource_key.location")?;
-            let dimension = game.external_object(&location, c"toString", "()Ljava/lang/String;")?;
-            let dimension = game.string(dimension)?;
-            if let Some(world) = &mut cache.0
-                && world.info.dimension == dimension
-            {
-                return operation(&mut game, client, &level, &player, world).map(Some);
-            }
-            cache.0 = None;
-            let level_ref = game
-                .env
-                .new_weak_ref(&level)
-                .map_err(|error| map_local_jni_error(game.env, error))?;
-            let world = cache.0.insert(CurrentWorld {
-                level: level_ref,
-                info: WorldInfo {
-                    dimension,
-                    generation: WorldGeneration(next_identity()?),
-                },
-                entities: HashMap::new(),
-            });
-            operation(&mut game, client, &level, &player, world).map(Some)
+            // Drop world_cache before invoking Java methods so re-entrant hooks never deadlock.
+            operation(&mut game, client, &level, &player, &cache).map(Some)
         })
     }
 
     /// Returns the current dimension and world generation.
     pub fn world(&self) -> Result<Option<WorldInfo>> {
-        self.with_world(|_, _, _, _, world| Ok(world.info.clone()))
+        let cache = self.world_cache.clone();
+        self.with_game_thread(move |env, members, client| {
+            let mut game = Mapped { env, members };
+            let level = game.field_object(client, "minecraft.client.level")?;
+            let player = game.field_object(client, "minecraft.client.player")?;
+            WorldCache::sync(&cache, &mut game, &level, &player)
+        })
     }
 
     /// Whether the client has both a level and a local player.
@@ -229,14 +261,14 @@ impl Session {
     /// Snapshots every tracked entity, including the local player and entities outside the view.
     pub fn entities(&self) -> Result<Option<Vec<EntitySnapshot>>> {
         let legacy = self.environment().minecraft_version == "1.21";
-        self.with_world(move |game, _, level, player, world| {
+        self.with_world(move |game, _, level, player, cache| {
             let all = game.call_object(level, "minecraft.client_level.entities_for_rendering")?;
             let player_id = game.call_int(player, "minecraft.entity.get_id")?;
             let mut snapshots = Vec::new();
             game.each(&all, 96, |game, entity| {
                 if !game.call_bool(entity, "minecraft.entity.is_removed")? {
                     let id = game.call_int(entity, "minecraft.entity.get_id")?;
-                    let handle = world.handle(game, entity, id)?;
+                    let handle = WorldCache::handle(cache, game, entity, id)?;
                     snapshots.push(read_entity(game, entity, handle, legacy)?);
                 }
                 Ok(())
@@ -244,13 +276,15 @@ impl Session {
             if !snapshots.iter().any(|entity| entity.entity_id == player_id)
                 && !game.call_bool(player, "minecraft.entity.is_removed")?
             {
-                let handle = world.handle(game, player, player_id)?;
+                let handle = WorldCache::handle(cache, game, player, player_id)?;
                 snapshots.push(read_entity(game, player, handle, legacy)?);
             }
             let live: std::collections::HashSet<_> = snapshots.iter().map(|e| e.handle).collect();
-            world
-                .entities
-                .retain(|_, (handle, _)| live.contains(handle));
+            if let Some(world) = &mut cache.lock().unwrap_or_else(|error| error.into_inner()).0 {
+                world
+                    .entities
+                    .retain(|_, (handle, _)| live.contains(handle));
+            }
             Ok(snapshots)
         })
     }
@@ -258,18 +292,22 @@ impl Session {
     /// Resolves an entity handle on the game thread. Returns `None` after removal or a world change.
     pub fn entity(&self, handle: EntityHandle) -> Result<Option<EntitySnapshot>> {
         let legacy = self.environment().minecraft_version == "1.21";
-        self.with_world(move |game, _, level, player, world| {
-            if handle.generation != world.info.generation {
-                return Ok(None);
+        self.with_world(move |game, _, level, player, cache| {
+            {
+                let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+                let Some(world) = &guard.0 else {
+                    return Ok(None);
+                };
+                if handle.generation != world.info.generation
+                    || world
+                        .entities
+                        .get(&handle.entity_id)
+                        .is_none_or(|(current, _)| *current != handle)
+                {
+                    return Ok(None);
+                }
             }
-            let Some((current, reference)) = world.entities.get(&handle.entity_id) else {
-                return Ok(None);
-            };
-            if *current != handle {
-                return Ok(None);
-            }
-            let entity = object_call(
-                game,
+            let entity = game.call_object_args(
                 level,
                 "minecraft.client_level.get_entity",
                 &[INT],
@@ -282,11 +320,24 @@ impl Session {
             } else {
                 &entity
             };
-            if entity.is_null()
-                || !same_target(game, reference, entity)?
-                || game.call_bool(entity, "minecraft.entity.is_removed")?
-            {
-                world.entities.remove(&handle.entity_id);
+            let matches = if entity.is_null() {
+                false
+            } else {
+                let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+                guard
+                    .0
+                    .as_ref()
+                    .and_then(|world| world.entities.get(&handle.entity_id))
+                    .filter(|(current, _)| *current == handle)
+                    .map(|(_, reference)| same_target(game, reference, entity))
+                    .transpose()?
+                    .unwrap_or(false)
+            };
+            if !matches || game.call_bool(entity, "minecraft.entity.is_removed")? {
+                if let Some(world) = &mut cache.lock().unwrap_or_else(|error| error.into_inner()).0
+                {
+                    world.entities.remove(&handle.entity_id);
+                }
                 return Ok(None);
             }
             read_entity(game, entity, handle, legacy).map(Some)
@@ -296,9 +347,9 @@ impl Session {
 
     /// Reads the crosshair target, or `Hit::Miss` if the game has no current target.
     pub fn hit(&self) -> Result<Option<Hit>> {
-        self.with_world(|game, client, level, player, world| {
+        self.with_world(|game, client, level, player, cache| {
             let hit = game.field_object(client, "minecraft.client.hit_result")?;
-            read_hit(game, &hit, level, player, world)
+            read_hit(game, &hit, level, player, cache)
         })
     }
 
@@ -328,15 +379,19 @@ impl Session {
         self.with_world(move |game, _, level, _, _| {
             let reader = BlockReader::resolve(game)?;
             let mut samples = Vec::with_capacity((2 * radius + 1).pow(3) as usize);
-            for y in center.y - radius..=center.y + radius {
-                for z in center.z - radius..=center.z + radius {
-                    for x in center.x - radius..=center.x + radius {
-                        let pos = BlockPos { x, y, z };
-                        let sample = game.frame(24, |game| reader.read(game, level, pos))?;
-                        samples.push((pos, sample));
+            game.frame(32, |game| {
+                let mut block_ids = Vec::with_capacity(8);
+                for y in center.y - radius..=center.y + radius {
+                    for z in center.z - radius..=center.z + radius {
+                        for x in center.x - radius..=center.x + radius {
+                            let pos = BlockPos { x, y, z };
+                            let sample = reader.read(game, level, pos, Some(&mut block_ids))?;
+                            samples.push((pos, sample));
+                        }
                     }
                 }
-            }
+                Ok(())
+            })?;
             Ok(samples)
         })
     }
@@ -368,8 +423,7 @@ impl Session {
                 &[&start, &end, &block_mode, &fluid_mode, player]
                     .map(|obj| JValue::from(obj).as_jni()),
             )?;
-            let hit = object_call(
-                game,
+            let hit = game.call_object_args(
                 level,
                 "minecraft.level.clip",
                 &[JavaType::Object],
@@ -417,24 +471,6 @@ impl Session {
 
 const INT: JavaType = JavaType::Primitive(Primitive::Int);
 const DOUBLE: JavaType = JavaType::Primitive(Primitive::Double);
-
-pub(crate) fn object_call<'local, const N: usize>(
-    game: &mut Mapped<'_, 'local>,
-    receiver: &JObject<'_>,
-    symbol: &str,
-    types: &[JavaType; N],
-    args: &[JValue<'_>; N],
-) -> Result<JObject<'local>> {
-    game.call(
-        receiver,
-        symbol,
-        types,
-        ReturnType::Object,
-        &args.each_ref().map(JValue::as_jni),
-    )?
-    .l()
-    .map_err(|error| map_local_jni_error(game.env, error))
-}
 
 pub(crate) fn new_vec3<'local>(
     game: &mut Mapped<'_, 'local>,
@@ -526,11 +562,12 @@ impl<'local> BlockReader<'local> {
         })
     }
 
-    fn read(
+    fn read<'frame>(
         &self,
-        game: &mut Mapped<'_, '_>,
+        game: &mut Mapped<'_, 'frame>,
         level: &JObject<'_>,
         pos: BlockPos,
+        block_ids: Option<&mut Vec<(JObject<'frame>, String)>>,
     ) -> Result<BlockSample> {
         fn call_obj<'local>(
             env: &mut jvm_link::jni::Env<'local>,
@@ -574,7 +611,32 @@ impl<'local> BlockReader<'local> {
             &[JValue::Object(&pos_obj).as_jni()],
         )?;
         let block = call_obj(game.env, &state, self.get_block, &[])?;
-        let id = call_obj(game.env, &block, self.get_description_id, &[])?;
+        let block_id = if let Some(cache) = block_ids {
+            let mut found = None;
+            for (cached_block, cached_id) in cache.iter() {
+                if game.same_object(&block, cached_block)? {
+                    found = Some(cached_id.clone());
+                    break;
+                }
+            }
+            if let Some(id) = found {
+                game.env.delete_local_ref(block);
+                id
+            } else {
+                let id_obj = call_obj(game.env, &block, self.get_description_id, &[])?;
+                let id = game.string(id_obj)?;
+                if cache.len() < 8 {
+                    cache.push((block, id.clone()));
+                } else {
+                    game.env.delete_local_ref(block);
+                }
+                id
+            }
+        } else {
+            let id_obj = call_obj(game.env, &block, self.get_description_id, &[])?;
+            game.env.delete_local_ref(block);
+            game.string(id_obj)?
+        };
         let shape = call_obj(
             game.env,
             &state,
@@ -585,13 +647,18 @@ impl<'local> BlockReader<'local> {
             ],
         )?;
         let fluid = call_obj(game.env, &state, self.get_fluid_state, &[])?;
-        Ok(BlockSample {
-            block_id: game.string(id)?,
+        let sample = Ok(BlockSample {
+            block_id,
             air: call_bool(game.env, &state, self.is_air)?,
             replaceable: call_bool(game.env, &state, self.can_be_replaced)?,
             collision_empty: call_bool(game.env, &shape, self.shape_is_empty)?,
             fluid: !call_bool(game.env, &fluid, self.fluid_is_empty)?,
-        })
+        });
+        game.env.delete_local_ref(fluid);
+        game.env.delete_local_ref(shape);
+        game.env.delete_local_ref(state);
+        game.env.delete_local_ref(pos_obj);
+        sample
     }
 }
 
@@ -601,7 +668,7 @@ fn read_block(
     pos: BlockPos,
 ) -> Result<BlockSample> {
     let reader = BlockReader::resolve(game)?;
-    reader.read(game, level, pos)
+    reader.read(game, level, pos, None)
 }
 
 fn read_hit(
@@ -609,7 +676,7 @@ fn read_hit(
     hit: &JObject<'_>,
     level: &JObject<'_>,
     player: &JObject<'_>,
-    world: &mut CurrentWorld,
+    cache: &std::sync::Mutex<WorldCache>,
 ) -> Result<Hit> {
     if hit.is_null() {
         return Ok(Hit::Miss);
@@ -657,8 +724,7 @@ fn read_hit(
         return Ok(Hit::Miss);
     }
     let entity_id = game.call_int(&entity, "minecraft.entity.get_id")?;
-    let current = object_call(
-        game,
+    let current = game.call_object_args(
         level,
         "minecraft.client_level.get_entity",
         &[INT],
@@ -669,7 +735,7 @@ fn read_hit(
     {
         return Ok(Hit::Miss);
     }
-    let handle = world.handle(game, &entity, entity_id)?;
+    let handle = WorldCache::handle(cache, game, &entity, entity_id)?;
     Ok(Hit::Entity {
         entity_id,
         handle,

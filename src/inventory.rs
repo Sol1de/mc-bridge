@@ -214,16 +214,12 @@ fn read_inventory(game: &mut Mapped<'_, '_>, player: &JObject<'_>) -> Result<Inv
     let mut main = std::array::from_fn(|_| None);
     for (index, slot) in main.iter_mut().enumerate() {
         *slot = game.frame(32, |game| {
-            let stack = game
-                .call(
-                    &inventory,
-                    "minecraft.inventory.get_item",
-                    &[INT],
-                    ReturnType::Object,
-                    &[JValue::Int(index as i32).as_jni()],
-                )?
-                .l()
-                .map_err(|error| map_local_jni_error(game.env, error))?;
+            let stack = game.call_object_args(
+                &inventory,
+                "minecraft.inventory.get_item",
+                &[INT],
+                &[JValue::Int(index as i32)],
+            )?;
             read_item(game, &stack)
         })?;
     }

@@ -2,7 +2,7 @@ use crate::{
     BlockPos, BridgeError, Direction, Hit, Result, Session,
     environment::map_local_jni_error,
     mapped::Mapped,
-    world::{new_block_pos, new_vec3, object_call},
+    world::{new_block_pos, new_vec3},
 };
 use jvm_link::jni::{
     objects::{JObject, JValue},
@@ -222,8 +222,12 @@ impl Session {
     ) -> Result<Option<T>> {
         self.with_world(move |game, client, level, player, _| {
             let mode = game.field_object(client, "minecraft.client.game_mode")?;
-            operation(game, &mode, level, player)
+            if mode.is_null() {
+                return Ok(None);
+            }
+            operation(game, &mode, level, player).map(Some)
         })
+        .map(Option::flatten)
     }
 }
 
@@ -232,8 +236,7 @@ fn entity<'local>(
     level: &JObject<'_>,
     id: i32,
 ) -> Result<JObject<'local>> {
-    let target = object_call(
-        game,
+    let target = game.call_object_args(
         level,
         "minecraft.client_level.get_entity",
         &[INT],

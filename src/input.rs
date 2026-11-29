@@ -102,31 +102,32 @@ impl Session {
                 let name = game.external_object(&kind, c"name", "()Ljava/lang/String;")?;
                 if game.string(name)? == "SCANCODE" {
                     // GLFW polls key tokens, so translate a platform scancode back to its token.
-                    let get_scancode = game
-                        .env
-                        .get_static_method_id(
-                            &glfw,
-                            jstr(c"glfwGetKeyScancode"),
-                            msig("(I)I").method_signature(),
-                        )
-                        .map_err(|error| map_local_jni_error(game.env, error))?;
-                    let mut token = None;
-                    for candidate in GLFW_KEY_RANGES.iter().flat_map(Clone::clone) {
-                        let scancode = unsafe {
-                            game.env.call_static_method_unchecked(
+                    let token = members.cached_scancode_key(code, || {
+                        let get_scancode = game
+                            .env
+                            .get_static_method_id(
                                 &glfw,
-                                get_scancode,
-                                ReturnType::Primitive(Primitive::Int),
-                                &[JValue::Int(candidate).as_jni()],
+                                jstr(c"glfwGetKeyScancode"),
+                                msig("(I)I").method_signature(),
                             )
+                            .map_err(|error| map_local_jni_error(game.env, error))?;
+                        for candidate in GLFW_KEY_RANGES.iter().flat_map(Clone::clone) {
+                            let scancode = unsafe {
+                                game.env.call_static_method_unchecked(
+                                    &glfw,
+                                    get_scancode,
+                                    ReturnType::Primitive(Primitive::Int),
+                                    &[JValue::Int(candidate).as_jni()],
+                                )
+                            }
+                            .and_then(|value| value.i())
+                            .map_err(|error| map_local_jni_error(game.env, error))?;
+                            if scancode == code {
+                                return Ok(Some(candidate));
+                            }
                         }
-                        .and_then(|value| value.i())
-                        .map_err(|error| map_local_jni_error(game.env, error))?;
-                        if scancode == code {
-                            token = Some(candidate);
-                            break;
-                        }
-                    }
+                        Ok(None)
+                    })?;
                     let Some(token) = token else { return Ok(false) };
                     code = token;
                 }

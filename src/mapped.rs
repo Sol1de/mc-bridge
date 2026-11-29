@@ -159,9 +159,25 @@ impl<'local> Mapped<'_, 'local> {
         object: &JObject<'_>,
         symbol: &str,
     ) -> Result<JObject<'local>> {
-        self.call(object, symbol, &[], ReturnType::Object, &[])?
-            .l()
-            .map_err(|error| map_local_jni_error(self.env, error))
+        self.call_object_args(object, symbol, &[], &[])
+    }
+
+    pub(crate) fn call_object_args<const N: usize>(
+        &mut self,
+        object: &JObject<'_>,
+        symbol: &str,
+        types: &[JavaType; N],
+        args: &[JValue<'_>; N],
+    ) -> Result<JObject<'local>> {
+        self.call(
+            object,
+            symbol,
+            types,
+            ReturnType::Object,
+            &args.each_ref().map(JValue::as_jni),
+        )?
+        .l()
+        .map_err(|error| map_local_jni_error(self.env, error))
     }
 
     pub(crate) fn call_static(

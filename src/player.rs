@@ -104,11 +104,16 @@ impl Session {
     /// Reads a single owned snapshot of the local player, or `None` outside a world.
     pub fn player(&self) -> Result<Option<PlayerSnapshot>> {
         let legacy_profile = self.environment().minecraft_version == "1.21";
-        self.with_world(move |game, client, _, player, world| {
+        self.with_world(move |game, client, _, player, cache| {
+            let controller = game.field_object(client, "minecraft.client.game_mode")?;
+            if controller.is_null() {
+                return Ok(None);
+            }
             let id = game.call_int(player, "minecraft.entity.get_id")?;
-            let handle = world.handle(game, player, id)?;
-            read_player(game, client, player, handle, legacy_profile)
+            let handle = crate::world::WorldCache::handle(cache, game, player, id)?;
+            read_player(game, &controller, player, handle, legacy_profile).map(Some)
         })
+        .map(Option::flatten)
     }
 
     /// Sets current and previous rotation so the camera turns without interpolation.
@@ -279,7 +284,7 @@ fn set_flag(
 
 fn read_player<'local>(
     game: &mut Mapped<'_, 'local>,
-    client: &JObject<'local>,
+    controller: &JObject<'local>,
     player: &JObject<'local>,
     handle: crate::EntityHandle,
     legacy_profile: bool,
@@ -307,7 +312,7 @@ fn read_player<'local>(
             player,
             "minecraft.living_entity.get_use_item_remaining_ticks",
         )?,
-        game_mode: read_game_mode(game, client)?,
+        game_mode: read_game_mode(game, controller)?,
         flying: game.field_bool(&abilities, "minecraft.abilities.flying")?,
         may_fly: game.field_bool(&abilities, "minecraft.abilities.mayfly")?,
         instabuild: game.field_bool(&abilities, "minecraft.abilities.instabuild")?,
@@ -315,10 +320,9 @@ fn read_player<'local>(
     })
 }
 
-fn read_game_mode(game: &mut Mapped<'_, '_>, client: &JObject<'_>) -> Result<GameMode> {
-    let controller = game.field_object(client, "minecraft.client.game_mode")?;
+fn read_game_mode(game: &mut Mapped<'_, '_>, controller: &JObject<'_>) -> Result<GameMode> {
     let mode = game.call_object(
-        &controller,
+        controller,
         "minecraft.multi_player_game_mode.get_player_mode",
     )?;
     read_mode(game, &mode)?.ok_or_else(|| BridgeError::Jvm {
@@ -486,16 +490,12 @@ pub(crate) fn read_equipment_slot(
 ) -> Result<Option<ItemStackInfo>> {
     game.frame(16, |game| {
         let key = game.static_object(slot)?;
-        let stack = game
-            .call(
-                entity,
-                "minecraft.living_entity.get_item_by_slot",
-                &[JavaType::Object],
-                ReturnType::Object,
-                &[JValue::from(&key).as_jni()],
-            )?
-            .l()
-            .map_err(|error| map_local_jni_error(game.env, error))?;
+        let stack = game.call_object_args(
+            entity,
+            "minecraft.living_entity.get_item_by_slot",
+            &[JavaType::Object],
+            &[JValue::from(&key)],
+        )?;
         read_item(game, &stack)
     })
 }

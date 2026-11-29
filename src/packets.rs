@@ -17,10 +17,15 @@ use jvm_link::jni::{
 use std::{
     collections::VecDeque,
     mem::ManuallyDrop,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 const VOID: ReturnType = ReturnType::Primitive(Primitive::Void);
+static ACTIVE_BYPASS: LazyLock<Mutex<Option<BypassEntry>>> = LazyLock::new(Mutex::default);
+static NEXT_HELD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Packet hook categories exposed by [`Session::subscribe_packets`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,6 +33,16 @@ pub enum PacketKind {
     EntityMotion,
     EntityPosition,
     MovePlayer,
+}
+
+impl PacketKind {
+    const fn index(self) -> usize {
+        match self {
+            Self::EntityMotion => 0,
+            Self::EntityPosition => 1,
+            Self::MovePlayer => 2,
+        }
+    }
 }
 
 /// Decoded packet payload passed to a [`Session::subscribe_packets`] callback.
@@ -60,9 +75,11 @@ pub enum PacketDecision {
 }
 
 struct HeldPacket {
+    seq: u64,
     packet_kind: PacketKind,
     intercept_kind: InterceptKind,
     packet: Global<JObject<'static>>,
+    next_holders: Vec<(Weak<SessionPackets>, u64)>,
 }
 
 struct BypassEntry {
@@ -73,9 +90,41 @@ struct BypassEntry {
 
 #[derive(Default)]
 struct PacketState {
+    closed: bool,
+    release_epochs: [u64; 3],
     listener: Option<Global<JObject<'static>>>,
     held: VecDeque<HeldPacket>,
-    bypass: Option<BypassEntry>,
+}
+
+impl PacketState {
+    fn insert_sorted(&mut self, item: HeldPacket) {
+        let pos = self
+            .held
+            .binary_search_by_key(&item.seq, |existing| existing.seq)
+            .unwrap_or_else(|p| p);
+        self.held.insert(pos, item);
+    }
+
+    fn bump_release_epoch(&mut self, filter: Option<PacketKind>) {
+        match filter {
+            Some(kind) => {
+                let slot = &mut self.release_epochs[kind.index()];
+                *slot = slot.wrapping_add(1);
+            }
+            None => {
+                for slot in &mut self.release_epochs {
+                    *slot = slot.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    fn has_held(&self, filter: Option<PacketKind>) -> bool {
+        match filter {
+            None => !self.held.is_empty(),
+            Some(kind) => self.held.iter().any(|item| item.packet_kind == kind),
+        }
+    }
 }
 
 pub(crate) struct SessionPackets {
@@ -104,8 +153,9 @@ impl SessionPackets {
 
     pub(crate) fn discard_all(&self, backend: &Backend) {
         let has_refs = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            !state.held.is_empty() || state.listener.is_some() || state.bypass.is_some()
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            !state.held.is_empty() || state.listener.is_some()
         };
         if !has_refs {
             return;
@@ -114,21 +164,70 @@ impl SessionPackets {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.held.clear();
             state.listener = None;
-            state.bypass = None;
             Ok(())
         });
     }
 
-    fn has_held(&self, filter: Option<PacketKind>) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match filter {
-            None => !state.held.is_empty(),
-            Some(kind) => state.held.iter().any(|item| item.packet_kind == kind),
+    fn release_epoch(&self, kind: PacketKind) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_epochs[kind.index()]
+    }
+
+    fn prepare_release(&self, filter: Option<PacketKind>, close: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if close {
+            state.closed = true;
         }
+        if !state.has_held(filter) {
+            state.bump_release_epoch(filter);
+            return false;
+        }
+        true
+    }
+
+    fn push_held(
+        &self,
+        game: &mut Mapped<'_, '_>,
+        listener: &JObject<'_>,
+        expected_epoch: u64,
+        item: HeldPacket,
+    ) -> Result<Option<HeldPacket>> {
+        let kind_idx = item.packet_kind.index();
+        let (rejected, needs_listener) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                state.closed || state.release_epochs[kind_idx] != expected_epoch,
+                state.listener.is_none(),
+            )
+        };
+        if rejected {
+            return Ok(Some(item));
+        }
+        let new_listener = if needs_listener {
+            Some(
+                game.env
+                    .new_global_ref(listener)
+                    .map_err(|e| map_local_jni_error(game.env, e))?,
+            )
+        } else {
+            None
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.release_epochs[kind_idx] != expected_epoch {
+            return Ok(Some(item));
+        }
+        if state.listener.is_none() {
+            state.listener = new_listener;
+        }
+        state.insert_sorted(item);
+        Ok(None)
     }
 
     fn drain_held(&self, filter: Option<PacketKind>) -> VecDeque<HeldPacket> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.bump_release_epoch(filter);
         let drained = match filter {
             None => std::mem::take(&mut state.held),
             Some(kind) => {
@@ -157,8 +256,9 @@ impl SessionPackets {
         backend: &Arc<Backend>,
         members: &Arc<MemberCache>,
         filter: Option<PacketKind>,
+        close: bool,
     ) -> Result<()> {
-        if !self.has_held(None) {
+        if !self.prepare_release(filter, close) {
             return Ok(());
         }
         let this = self.clone();
@@ -167,10 +267,17 @@ impl SessionPackets {
             let active_conn = game.call_object(client, "minecraft.client.get_connection")?;
             this.purge_stale_held(&mut game, &active_conn)?;
             if active_conn.is_null() {
+                this.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bump_release_epoch(filter);
                 return Ok(());
             }
             let mut items = this.drain_held(filter);
             while let Some(item) = items.pop_front() {
+                let Some(item) = transfer_to_next_holder(&mut game, &active_conn, item)? else {
+                    continue;
+                };
                 let listener_global = game
                     .env
                     .new_global_ref(&active_conn)
@@ -180,14 +287,13 @@ impl SessionPackets {
                     .new_local_ref(&item.packet)
                     .map_err(|e| map_local_jni_error(game.env, e))?;
                 {
-                    let mut state = this.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.bypass = Some(BypassEntry {
+                    *ACTIVE_BYPASS.lock().unwrap_or_else(|e| e.into_inner()) = Some(BypassEntry {
                         kind: item.intercept_kind,
                         listener: listener_global,
                         packet: item.packet,
                     });
                 }
-                let _clear_bypass = ClearBypassGuard(&this);
+                let _clear_bypass = ClearBypassGuard;
                 let call_res = game.call(
                     &active_conn,
                     item.intercept_kind.symbol(),
@@ -203,8 +309,8 @@ impl SessionPackets {
                         if state.listener.is_none() {
                             state.listener = rest_listener;
                         }
-                        while let Some(remaining) = items.pop_back() {
-                            state.held.push_front(remaining);
+                        while let Some(remaining) = items.pop_front() {
+                            state.insert_sorted(remaining);
                         }
                     }
                     return Err(err);
@@ -242,55 +348,82 @@ impl SessionPackets {
         }
         Ok(())
     }
+}
 
-    fn take_bypass_if_matches(
-        &self,
-        game: &mut Mapped<'_, '_>,
-        kind: InterceptKind,
-        receiver: &JObject<'_>,
-        packet: &JObject<'_>,
-    ) -> Result<bool> {
-        let bypass = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match state.bypass.as_ref() {
-                Some(entry) if entry.kind == kind => state.bypass.take(),
-                _ => return Ok(false),
+fn transfer_to_next_holder(
+    game: &mut Mapped<'_, '_>,
+    active_conn: &JObject<'_>,
+    mut item: HeldPacket,
+) -> Result<Option<HeldPacket>> {
+    while !item.next_holders.is_empty() {
+        let (next, saved_epoch) = item.next_holders.remove(0);
+        let Some(target) = next.upgrade() else {
+            continue;
+        };
+        {
+            let state = target.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed || state.release_epochs[item.packet_kind.index()] != saved_epoch {
+                continue;
             }
-        };
-        let Some(entry) = bypass else {
-            return Ok(false);
-        };
-        let listener_local = game
-            .env
-            .new_local_ref(&entry.listener)
-            .map_err(|e| map_local_jni_error(game.env, e))?;
-        let packet_local = game
-            .env
-            .new_local_ref(&entry.packet)
-            .map_err(|e| map_local_jni_error(game.env, e))?;
-        let matches = game.same_object(receiver, &listener_local)?
-            && game.same_object(packet, &packet_local)?;
-        game.env.delete_local_ref(packet_local);
-        game.env.delete_local_ref(listener_local);
-        if matches {
-            drop(entry);
-            Ok(true)
-        } else {
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).bypass = Some(entry);
-            Ok(false)
         }
+        let still_active = target
+            .hooks
+            .upgrade()
+            .is_some_and(|hooks| hooks.has_active_packet_kind(item.packet_kind));
+        if !still_active {
+            continue;
+        }
+        target.purge_stale_held(game, active_conn)?;
+        match target.push_held(game, active_conn, saved_epoch, item)? {
+            None => return Ok(None),
+            Some(returned) => item = returned,
+        }
+    }
+    Ok(Some(item))
+}
+
+fn take_bypass_if_matches(
+    game: &mut Mapped<'_, '_>,
+    kind: InterceptKind,
+    receiver: &JObject<'_>,
+    packet: &JObject<'_>,
+) -> Result<bool> {
+    let bypass = {
+        let mut slot = ACTIVE_BYPASS.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(entry) if entry.kind == kind => slot.take(),
+            _ => return Ok(false),
+        }
+    };
+    let Some(entry) = bypass else {
+        return Ok(false);
+    };
+    let listener_local = game
+        .env
+        .new_local_ref(&entry.listener)
+        .map_err(|e| map_local_jni_error(game.env, e))?;
+    let packet_local = game
+        .env
+        .new_local_ref(&entry.packet)
+        .map_err(|e| map_local_jni_error(game.env, e))?;
+    let matches =
+        game.same_object(receiver, &listener_local)? && game.same_object(packet, &packet_local)?;
+    game.env.delete_local_ref(packet_local);
+    game.env.delete_local_ref(listener_local);
+    if matches {
+        drop(entry);
+        Ok(true)
+    } else {
+        *ACTIVE_BYPASS.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+        Ok(false)
     }
 }
 
-struct ClearBypassGuard<'a>(&'a SessionPackets);
+struct ClearBypassGuard;
 
-impl Drop for ClearBypassGuard<'_> {
+impl Drop for ClearBypassGuard {
     fn drop(&mut self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .bypass = None;
+        *ACTIVE_BYPASS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -344,7 +477,7 @@ impl Session {
             return Err(BridgeError::Disconnected);
         };
         self.packets
-            .deliver_held_arc(&self.dispatcher, &self.backend, members, Some(kind))
+            .deliver_held_arc(&self.dispatcher, &self.backend, members, Some(kind), false)
     }
 }
 
@@ -354,7 +487,7 @@ pub(crate) fn release_all_on_disconnect(
     backend: &Arc<Backend>,
     members: &Arc<MemberCache>,
 ) -> Result<()> {
-    packets.deliver_held_arc(dispatcher, backend, members, None)
+    packets.deliver_held_arc(dispatcher, backend, members, None, true)
 }
 
 pub(crate) fn release_unsubscribed_packets(
@@ -370,10 +503,10 @@ pub(crate) fn release_unsubscribed_packets(
         return Ok(());
     };
     for &kind in kinds {
-        if hooks.has_active_packet_kind(kind) || !packets.has_held(Some(kind)) {
+        if hooks.has_active_packet_kind(kind) {
             continue;
         }
-        packets.deliver_held_arc(&dispatcher, &backend, &members, Some(kind))?;
+        packets.deliver_held_arc(&dispatcher, &backend, &members, Some(kind), false)?;
     }
     Ok(())
 }
@@ -425,8 +558,7 @@ fn handle_intercept(
         guards.push(op_guard);
         active_subs.push((sub, backend, members, packets));
     }
-    let Some((_, first_backend, first_members, first_packets)) = active_subs.first().cloned()
-    else {
+    let Some((_, first_backend, first_members, _)) = active_subs.first().cloned() else {
         return 0;
     };
 
@@ -459,7 +591,6 @@ fn handle_intercept(
                 return Ok(Prep::PassThrough);
             }
             let active_conn = game.call_object(&client, "minecraft.client.get_connection")?;
-            let mut any_bypass = false;
             let mut checked_packets: Vec<&Arc<SessionPackets>> = Vec::new();
             for (_, _, _, packets) in &active_subs {
                 if checked_packets
@@ -470,11 +601,11 @@ fn handle_intercept(
                 }
                 checked_packets.push(packets);
                 packets.purge_stale_held(&mut game, &active_conn)?;
-                if packets.take_bypass_if_matches(&mut game, kind, &receiver, &packet)? {
-                    any_bypass = true;
-                }
             }
-            if active_conn.is_null() || !game.same_object(&receiver, &active_conn)? || any_bypass {
+            if active_conn.is_null()
+                || !game.same_object(&receiver, &active_conn)?
+                || take_bypass_if_matches(&mut game, kind, &receiver, &packet)?
+            {
                 return Ok(Prep::PassThrough);
             }
             let decoded = decode_packet(&mut game, &client, kind, &packet)?;
@@ -504,23 +635,38 @@ fn handle_intercept(
 
     let mut working_event = orig_event.clone();
     let mut final_decision = PacketDecision::Pass;
-    let mut hold_packets: Option<Arc<SessionPackets>> = None;
+    let mut hold_targets: Vec<(Arc<SessionPackets>, u64)> = Vec::new();
     let mut invalid_mutation = false;
+    // Keep in-flight guards until apply_res completes so foreign-thread unsubscribe cannot
+    // drain an empty queue before a newly held packet is pushed, while clearing `in_callback`
+    // immediately after each callback so nested packets from later subscribers still fire.
+    let mut cb_guards = Vec::with_capacity(active_subs.len());
 
     for (sub, _, _, packets) in &active_subs {
-        let Some(_cb_guard) = sub.enter_callback() else {
+        let Some(mut cb_guard) = sub.enter_callback() else {
             continue;
         };
         let before_event = working_event.clone();
-        match sub.invoke_packet(&mut working_event) {
+        let outcome = sub.invoke_packet(&mut working_event);
+        cb_guard.finish_callback();
+        cb_guards.push(cb_guard);
+        match outcome {
             Ok(decision) => {
                 if let Err(err) = validate_mutation(&orig_event, &working_event) {
                     sub.push_error(err);
                     working_event = before_event;
                     invalid_mutation = true;
                 } else {
-                    if decision == PacketDecision::Hold && hold_packets.is_none() {
-                        hold_packets = Some(packets.clone());
+                    if decision == PacketDecision::Hold {
+                        let epoch = packets.release_epoch(kind.packet_kind());
+                        if let Some((_, saved)) = hold_targets
+                            .iter_mut()
+                            .find(|(seen, _)| Arc::ptr_eq(seen, packets))
+                        {
+                            *saved = epoch;
+                        } else {
+                            hold_targets.push((packets.clone(), epoch));
+                        }
                     }
                     final_decision = combine_decision(final_decision, decision);
                 }
@@ -539,12 +685,21 @@ fn handle_intercept(
         return 1;
     }
 
-    let target_packets = hold_packets.as_ref().unwrap_or(&first_packets);
-    let still_held = final_decision == PacketDecision::Hold
-        && target_packets
-            .hooks
-            .upgrade()
-            .is_some_and(|hooks| hooks.has_active_packet_kind(kind.packet_kind()));
+    let active_holders: Vec<(Arc<SessionPackets>, u64)> = if final_decision == PacketDecision::Hold
+    {
+        hold_targets
+            .into_iter()
+            .filter(|(packets, _)| {
+                packets
+                    .hooks
+                    .upgrade()
+                    .is_some_and(|hooks| hooks.has_active_packet_kind(kind.packet_kind()))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let still_held = !active_holders.is_empty();
 
     let changed = working_event != orig_event;
     if !changed && !still_held {
@@ -578,37 +733,22 @@ fn handle_intercept(
                     .env
                     .new_global_ref(held_packet)
                     .map_err(|e| map_local_jni_error(game.env, e))?;
-                if let Some(obj) = replacement {
-                    game.env.delete_local_ref(obj);
-                }
-                let needs_listener = target_packets
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .listener
-                    .is_none();
-                let new_listener = if needs_listener {
-                    Some(
-                        game.env
-                            .new_global_ref(&*receiver)
-                            .map_err(|e| map_local_jni_error(game.env, e))?,
-                    )
-                } else {
-                    None
-                };
-                let mut state = target_packets
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if state.listener.is_none() {
-                    state.listener = new_listener;
-                }
-                state.held.push_back(HeldPacket {
+                let item = HeldPacket {
+                    seq: NEXT_HELD_SEQ.fetch_add(1, Ordering::Relaxed),
                     packet_kind: kind.packet_kind(),
                     intercept_kind: kind,
                     packet: packet_global,
-                });
-                return Ok(1);
+                    next_holders: active_holders
+                        .iter()
+                        .map(|(p, epoch)| (Arc::downgrade(p), *epoch))
+                        .collect(),
+                };
+                if transfer_to_next_holder(&mut game, &receiver, item)?.is_none() {
+                    if let Some(obj) = replacement {
+                        game.env.delete_local_ref(obj);
+                    }
+                    return Ok(1);
+                }
             }
 
             if let Some(new_pkt) = replacement {
@@ -714,16 +854,7 @@ fn apply_mutation<'local>(
             if velocity == orig_vel {
                 return Ok(None);
             }
-            let vec_args = [
-                JValue::Double(velocity.x).as_jni(),
-                JValue::Double(velocity.y).as_jni(),
-                JValue::Double(velocity.z).as_jni(),
-            ];
-            let vec = game.construct(
-                "minecraft.vec3.new",
-                &[JavaType::Primitive(Primitive::Double); 3],
-                &vec_args,
-            )?;
+            let vec = crate::world::new_vec3(game, *velocity)?;
             let pkt_args = [
                 JValue::Int(*entity_id).as_jni(),
                 JValue::Object(&vec).as_jni(),
@@ -842,16 +973,12 @@ fn decode_packet(
                 if !relatives.is_null() {
                     let level = game.field_object(client, "minecraft.client.level")?;
                     if !level.is_null() {
-                        let entity = game
-                            .call(
-                                &level,
-                                "minecraft.client_level.get_entity",
-                                &[JavaType::Primitive(Primitive::Int)],
-                                ReturnType::Object,
-                                &[JValue::Int(entity_id).as_jni()],
-                            )?
-                            .l()
-                            .map_err(|e| map_local_jni_error(game.env, e))?;
+                        let entity = game.call_object_args(
+                            &level,
+                            "minecraft.client_level.get_entity",
+                            &[JavaType::Primitive(Primitive::Int)],
+                            &[JValue::Int(entity_id)],
+                        )?;
                         if !entity.is_null() {
                             game.each(&relatives, 8, |game, rel| {
                                 let name =
@@ -915,16 +1042,12 @@ fn decode_packet(
             if level.is_null() {
                 return Ok(None);
             }
-            let entity = game
-                .call(
-                    packet,
-                    "minecraft.move_entity_packet.get_entity",
-                    &[JavaType::Object],
-                    ReturnType::Object,
-                    &[JValue::from(&level).as_jni()],
-                )?
-                .l()
-                .map_err(|e| map_local_jni_error(game.env, e))?;
+            let entity = game.call_object_args(
+                packet,
+                "minecraft.move_entity_packet.get_entity",
+                &[JavaType::Object],
+                &[JValue::from(&level)],
+            )?;
             if entity.is_null() {
                 return Ok(None);
             }
@@ -935,20 +1058,12 @@ fn decode_packet(
                 let xa = i64::from(game.call_short(packet, "minecraft.move_entity_packet.get_xa")?);
                 let ya = i64::from(game.call_short(packet, "minecraft.move_entity_packet.get_ya")?);
                 let za = i64::from(game.call_short(packet, "minecraft.move_entity_packet.get_za")?);
-                let decoded = game
-                    .call(
-                        &codec,
-                        "minecraft.vec_delta_codec.decode",
-                        &[JavaType::Primitive(Primitive::Long); 3],
-                        ReturnType::Object,
-                        &[
-                            JValue::Long(xa).as_jni(),
-                            JValue::Long(ya).as_jni(),
-                            JValue::Long(za).as_jni(),
-                        ],
-                    )?
-                    .l()
-                    .map_err(|e| map_local_jni_error(game.env, e))?;
+                let decoded = game.call_object_args(
+                    &codec,
+                    "minecraft.vec_delta_codec.decode",
+                    &[JavaType::Primitive(Primitive::Long); 3],
+                    &[JValue::Long(xa), JValue::Long(ya), JValue::Long(za)],
+                )?;
                 game.vec3(&decoded)?
             } else {
                 Vec3 {

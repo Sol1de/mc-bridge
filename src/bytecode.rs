@@ -1,0 +1,538 @@
+use crate::{
+    BridgeError, Result,
+    environment::{jstr, load_class, map_local_jni_error, msig},
+    hooks::{InterceptKind, ObserveKind, SubEntry, native_observe},
+    packets::native_intercept,
+    session::{Backend, map_jvm_error},
+};
+use jvm_link::{
+    JvmtiCapabilities, JvmtiSession,
+    jni::{
+        Env, NativeMethod, errors,
+        objects::{JByteArray, JClass, JClassLoader, JObject},
+        refs::Global,
+    },
+};
+use std::{
+    ffi::CStr,
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
+    thread,
+};
+
+const HOOKS_STATE: &CStr = c"java/lang/McBridgeHooks";
+const TRANSFORM: &CStr = c"jdk/internal/org/objectweb/asm/commons/BridgeTransform";
+const TRANSFORM_ADVICE: &CStr =
+    c"jdk/internal/org/objectweb/asm/commons/BridgeTransform$HookAdvice";
+const TRANSFORM_SPEC: &CStr = c"jdk/internal/org/objectweb/asm/commons/BridgeTransform$Spec";
+const DISABLE_TIMEOUT_MS: i64 = 5000;
+
+static REGISTRY: LazyLock<Mutex<ClassRegistry>> = LazyLock::new(Mutex::default);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HookKey {
+    TimingTick,
+    TimingFov,
+    Observe(ObserveKind),
+    Intercept(InterceptKind),
+    FrameTickGuard,
+}
+
+pub(crate) struct HookBinding {
+    pub(crate) key: HookKey,
+    pub(crate) method_name: String,
+    pub(crate) method_desc: String,
+    pub(crate) extra1: String,
+    pub(crate) extra2: String,
+    pub(crate) generation: i64,
+    pub(crate) timing_owners: usize,
+    pub(crate) subs: Vec<Arc<SubEntry>>,
+}
+
+impl HookBinding {
+    pub(crate) fn is_active(&self) -> bool {
+        self.timing_owners > 0 || self.subs.iter().any(|s| s.is_active())
+    }
+
+    fn spec_string(&self) -> String {
+        let kind_code = match self.key {
+            HookKey::TimingTick => 0,
+            HookKey::TimingFov => 1,
+            HookKey::Observe(k) => k.transform_kind(),
+            HookKey::Intercept(_) => 5,
+            HookKey::FrameTickGuard => 6,
+        };
+        format!(
+            "{kind_code}\n{}\n{}\n{}\n{}\n{}",
+            self.method_name, self.method_desc, self.generation, self.extra1, self.extra2
+        )
+    }
+}
+
+pub(crate) struct ClassEntry {
+    pub(crate) class: Global<JClass<'static>>,
+    runtime_name: String,
+    original: Vec<u8>,
+    pub(crate) bindings: Vec<HookBinding>,
+}
+
+#[derive(Default)]
+pub(crate) struct ClassRegistry {
+    native_users: usize,
+    native_enabled: bool,
+    pub(crate) classes: Vec<ClassEntry>,
+}
+
+impl ClassRegistry {
+    fn find_class_index(&self, env: &mut Env<'_>, owner: &JClass<'_>) -> Result<Option<usize>> {
+        for (idx, entry) in self.classes.iter().enumerate() {
+            if env
+                .is_same_object(&entry.class, owner)
+                .map_err(|e| map_local_jni_error(env, e))?
+            {
+                return Ok(Some(idx));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn acquire_native_user(&mut self, env: &mut Env<'_>) -> Result<()> {
+        if self.native_users == 0 || !self.native_enabled {
+            let hooks_cls =
+                bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
+            if self.native_users == 0 {
+                let observe = unsafe {
+                    NativeMethod::from_raw_parts(
+                        jstr(c"nativeObserve"),
+                        jstr(c"(JIF)V"),
+                        native_observe as *mut _,
+                    )
+                };
+                let intercept = unsafe {
+                    NativeMethod::from_raw_parts(
+                        jstr(c"nativeIntercept"),
+                        jstr(c"(JILjava/lang/Object;Ljava/lang/Object;)I"),
+                        native_intercept as *mut _,
+                    )
+                };
+                unsafe { env.register_native_methods(&hooks_cls, &[observe, intercept]) }
+                    .map_err(|e| map_local_jni_error(env, e))?;
+            }
+            if let Err(err) = env
+                .call_static_method(
+                    &hooks_cls,
+                    jstr(c"enable"),
+                    msig("()V").method_signature(),
+                    &[],
+                )
+                .map_err(|e| map_local_jni_error(env, e))
+            {
+                if self.native_users == 0 {
+                    let _ = env.unregister_native_methods(&hooks_cls);
+                }
+                env.delete_local_ref(hooks_cls);
+                return Err(err);
+            }
+            env.delete_local_ref(hooks_cls);
+            self.native_enabled = true;
+        }
+        self.native_users += 1;
+        Ok(())
+    }
+
+    pub(crate) fn release_native_user(&mut self, env: &mut Env<'_>) -> Result<()> {
+        if self.native_users == 0 {
+            return Ok(());
+        }
+        if self.native_users == 1 {
+            let hooks_cls =
+                bootstrap_class(env, HOOKS_STATE, include_bytes!("McBridgeHooks.class"))?;
+            self.native_enabled = false;
+            let idle = env
+                .call_static_method(
+                    &hooks_cls,
+                    jstr(c"disableAndWait"),
+                    msig("(J)Z").method_signature(),
+                    &[DISABLE_TIMEOUT_MS.into()],
+                )
+                .and_then(|v| v.z())
+                .map_err(|e| map_local_jni_error(env, e))?;
+            if !idle {
+                env.delete_local_ref(hooks_cls);
+                return Err(BridgeError::Jvm {
+                    message: "timed out waiting for native hook callbacks to exit".into(),
+                });
+            }
+            let unreg = env
+                .unregister_native_methods(&hooks_cls)
+                .map_err(|e| map_local_jni_error(env, e));
+            env.delete_local_ref(hooks_cls);
+            unreg?;
+        }
+        self.native_users -= 1;
+        Ok(())
+    }
+
+    pub(crate) fn apply_class(
+        &mut self,
+        backend: &Backend,
+        env: &mut Env<'_>,
+        idx: usize,
+        owner: &JClass<'_>,
+    ) -> Result<bool> {
+        let specs: Vec<String> = self.classes[idx]
+            .bindings
+            .iter()
+            .filter(|b| b.is_active())
+            .map(HookBinding::spec_string)
+            .collect();
+
+        if specs.is_empty() {
+            let mut jvmti = open_jvmti(backend)?;
+            let res = jvmti.retransform_classes(&[owner]).map_err(map_jvm_error);
+            let close_res = jvmti.close().map_err(map_jvm_error);
+            res?;
+            close_res?;
+            let removed = self.classes.swap_remove(idx);
+            drop(removed.class);
+            return Ok(true);
+        }
+
+        let mut jvmti = open_jvmti(backend)?;
+        let res = (|| {
+            let replacement = rewrite_bytes(env, &self.classes[idx].original, &specs)?;
+            replace(
+                &mut jvmti,
+                owner,
+                &self.classes[idx].runtime_name,
+                &self.classes[idx].original,
+                replacement,
+            )
+        })();
+        let close_res = jvmti.close().map_err(map_jvm_error);
+        res?;
+        close_res?;
+        Ok(false)
+    }
+
+    pub(crate) fn ensure_class_entry(
+        &mut self,
+        backend: &Backend,
+        env: &mut Env<'_>,
+        owner: &JClass<'_>,
+        runtime_name: &str,
+    ) -> Result<(usize, bool)> {
+        if let Some(idx) = self.find_class_index(env, owner)? {
+            return Ok((idx, false));
+        }
+        let mut jvmti = open_jvmti(backend)?;
+        let original = capture(&mut jvmti, owner, runtime_name);
+        let close_res = jvmti.close().map_err(map_jvm_error);
+        let original = original?;
+        close_res?;
+        let global = env
+            .new_global_ref(owner)
+            .map_err(|e| map_local_jni_error(env, e))?;
+        self.classes.push(ClassEntry {
+            class: global,
+            runtime_name: runtime_name.to_owned(),
+            original,
+            bindings: Vec::new(),
+        });
+        Ok((self.classes.len() - 1, true))
+    }
+
+    pub(crate) fn remove_subscription(
+        &mut self,
+        backend: &Backend,
+        env: &mut Env<'_>,
+        target: &Arc<SubEntry>,
+    ) -> Result<()> {
+        loop {
+            let mut found = None;
+            for (c_idx, entry) in self.classes.iter().enumerate() {
+                for (b_idx, binding) in entry.bindings.iter().enumerate() {
+                    if binding.subs.iter().any(|s| Arc::ptr_eq(s, target)) {
+                        found = Some((c_idx, b_idx));
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            let Some((c_idx, b_idx)) = found else {
+                return Ok(());
+            };
+            let other_active = self.classes[c_idx].bindings[b_idx]
+                .subs
+                .iter()
+                .any(|s| !Arc::ptr_eq(s, target) && s.is_active());
+            if other_active {
+                self.classes[c_idx].bindings[b_idx]
+                    .subs
+                    .retain(|s| !Arc::ptr_eq(s, target));
+                continue;
+            }
+            let owner = env
+                .new_local_ref(&self.classes[c_idx].class)
+                .map_err(|e| map_local_jni_error(env, e))?;
+            let res = self.apply_class(backend, env, c_idx, &owner);
+            env.delete_local_ref(owner);
+            if !res? {
+                for binding in &mut self.classes[c_idx].bindings {
+                    binding.subs.retain(|s| !Arc::ptr_eq(s, target));
+                }
+                self.classes[c_idx].bindings.retain(HookBinding::is_active);
+            }
+        }
+    }
+}
+
+pub(crate) fn lock_registry() -> MutexGuard<'static, ClassRegistry> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_timing_binding(
+    backend: &Backend,
+    env: &mut Env<'_>,
+    owner: &JClass<'_>,
+    runtime_name: &str,
+    key: HookKey,
+    method_name: &str,
+    method_desc: &str,
+    extra1: &str,
+    extra2: &str,
+) -> Result<()> {
+    let mut registry = lock_registry();
+    let (c_idx, created) = registry.ensure_class_entry(backend, env, owner, runtime_name)?;
+    if let Some(binding) = registry.classes[c_idx]
+        .bindings
+        .iter_mut()
+        .find(|b| b.key == key)
+    {
+        let had_active = binding.is_active();
+        binding.timing_owners += 1;
+        if had_active {
+            return Ok(());
+        }
+    } else {
+        registry.classes[c_idx].bindings.push(HookBinding {
+            key,
+            method_name: method_name.to_owned(),
+            method_desc: method_desc.to_owned(),
+            extra1: extra1.to_owned(),
+            extra2: extra2.to_owned(),
+            generation: 0,
+            timing_owners: 1,
+            subs: Vec::new(),
+        });
+    }
+
+    if let Err(err) = registry.apply_class(backend, env, c_idx, owner) {
+        if created {
+            let removed = registry.classes.swap_remove(c_idx);
+            drop(removed.class);
+        } else if let Some(b) = registry.classes[c_idx]
+            .bindings
+            .iter_mut()
+            .find(|b| b.key == key)
+        {
+            b.timing_owners = b.timing_owners.saturating_sub(1);
+            if b.timing_owners == 0 && b.subs.is_empty() {
+                registry.classes[c_idx]
+                    .bindings
+                    .retain(|b| b.timing_owners > 0 || !b.subs.is_empty());
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn release_timing_binding(
+    backend: &Backend,
+    env: &mut Env<'_>,
+    owner: &JClass<'_>,
+    key: HookKey,
+) -> Result<()> {
+    let mut registry = lock_registry();
+    let Some(c_idx) = registry.find_class_index(env, owner)? else {
+        return Ok(());
+    };
+    let Some(b_idx) = registry.classes[c_idx]
+        .bindings
+        .iter()
+        .position(|b| b.key == key)
+    else {
+        return Ok(());
+    };
+    if registry.classes[c_idx].bindings[b_idx].timing_owners == 0 {
+        return Ok(());
+    }
+    registry.classes[c_idx].bindings[b_idx].timing_owners -= 1;
+    if registry.classes[c_idx].bindings[b_idx].is_active() {
+        return Ok(());
+    }
+    match registry.apply_class(backend, env, c_idx, owner) {
+        Ok(false) => {
+            registry.classes[c_idx]
+                .bindings
+                .retain(HookBinding::is_active);
+            Ok(())
+        }
+        Ok(true) => Ok(()),
+        Err(err) => {
+            if c_idx < registry.classes.len() && b_idx < registry.classes[c_idx].bindings.len() {
+                registry.classes[c_idx].bindings[b_idx].timing_owners += 1;
+            }
+            Err(err)
+        }
+    }
+}
+
+fn rewrite_bytes(env: &mut Env<'_>, original: &[u8], specs: &[String]) -> Result<Vec<u8>> {
+    let transform = bootstrap_class(env, TRANSFORM, include_bytes!("BridgeTransform.class"))?;
+    let advice = bootstrap_class(
+        env,
+        TRANSFORM_ADVICE,
+        include_bytes!("BridgeTransform$HookAdvice.class"),
+    )?;
+    let spec_cls = bootstrap_class(
+        env,
+        TRANSFORM_SPEC,
+        include_bytes!("BridgeTransform$Spec.class"),
+    )?;
+    let result = (|| {
+        let bytes = env.byte_array_from_slice(original)?;
+        let spec_array = env.new_object_array(
+            i32::try_from(specs.len()).map_err(|_| errors::Error::WrongJValueType("", ""))?,
+            jstr(c"java/lang/String"),
+            JObject::null(),
+        )?;
+        for (i, spec) in specs.iter().enumerate() {
+            let s = env.new_string(spec)?;
+            spec_array.set_element(env, i, &s)?;
+            env.delete_local_ref(s);
+        }
+        let output = env
+            .call_static_method(
+                &transform,
+                jstr(c"rewrite"),
+                msig("([B[Ljava/lang/String;)[B").method_signature(),
+                &[(&bytes).into(), (&spec_array).into()],
+            )?
+            .l()?;
+        let output = env.cast_local::<JByteArray>(output)?;
+        env.convert_byte_array(&output)
+    })()
+    .map_err(|e| map_local_jni_error(env, e));
+    env.delete_local_ref(spec_cls);
+    env.delete_local_ref(advice);
+    env.delete_local_ref(transform);
+    result
+}
+
+pub(crate) fn bootstrap_class<'local>(
+    env: &mut Env<'local>,
+    name: &'static CStr,
+    bytes: &[u8],
+) -> Result<JClass<'local>> {
+    let class = match load_class(
+        env,
+        &JObject::null(),
+        name.to_str().expect("ASCII class name"),
+    ) {
+        Ok(class) => return Ok(class),
+        Err(jvm_link::Error::Operation(error)) => map_local_jni_error(env, error),
+        Err(error) => map_jvm_error(error),
+    };
+    match class {
+        BridgeError::Java { ref class, .. } if class == "java.lang.ClassNotFoundException" => {}
+        error => return Err(error),
+    }
+    env.define_class(Some(jstr(name)), JClassLoader::null(), bytes)
+        .map_err(|error| map_local_jni_error(env, error))
+}
+
+fn open_jvmti(backend: &Backend) -> Result<JvmtiSession<'_>> {
+    let mut session = backend.jvmti_session()?;
+    let mut caps = JvmtiCapabilities::default();
+    caps.set_can_retransform_classes(true);
+    session.open(&caps).map_err(map_jvm_error)?;
+    Ok(session)
+}
+
+// Only the initiating thread explicitly retransforms this one class. Initial loads and
+// retransforms initiated on other threads must never receive this class's replacement.
+fn capture(session: &mut JvmtiSession<'_>, class: &JClass<'_>, name: &str) -> Result<Vec<u8>> {
+    let name = name.as_bytes().to_owned();
+    let caller = thread::current().id();
+    let original = Arc::new(Mutex::new(None));
+    let captured = original.clone();
+    session
+        .enable_class_file_load_hook(move |event| {
+            if event.redefining
+                && caller == thread::current().id()
+                && event.name.is_none_or(|value| value.to_bytes() == name)
+            {
+                let bytes = event.bytes.to_vec();
+                *captured.lock().unwrap() = Some(bytes.clone());
+                // A byte-identical replacement makes HotSpot cache the retransformation
+                // baseline instead of recreating a different constant pool on each pass.
+                return Some(bytes);
+            }
+            None
+        })
+        .map_err(map_jvm_error)?;
+    let result = session.retransform_classes(&[class]).map_err(map_jvm_error);
+    session
+        .disable_class_file_load_hook()
+        .map_err(map_jvm_error)?;
+    result?;
+    original
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| BridgeError::Jvm {
+            message: "JVMTI did not supply the hook class".into(),
+        })
+}
+
+fn replace(
+    session: &mut JvmtiSession<'_>,
+    class: &JClass<'_>,
+    name: &str,
+    original: &[u8],
+    replacement: Vec<u8>,
+) -> Result<()> {
+    let name = name.as_bytes().to_owned();
+    let original = original.to_vec();
+    let caller = thread::current().id();
+    let replacement = Arc::new(Mutex::new(Some(replacement)));
+    let pending = replacement.clone();
+    session
+        .enable_class_file_load_hook(move |event| {
+            if !event.redefining
+                || caller != thread::current().id()
+                || event.name.is_some_and(|value| value.to_bytes() != name)
+                || event.bytes != original
+            {
+                return None;
+            }
+            pending.lock().unwrap().take()
+        })
+        .map_err(map_jvm_error)?;
+    let retransform_res = session.retransform_classes(&[class]).map_err(map_jvm_error);
+    let disable_res = session
+        .disable_class_file_load_hook()
+        .map_err(map_jvm_error);
+    retransform_res?;
+    disable_res?;
+    if replacement.lock().unwrap().is_some() {
+        return Err(BridgeError::Jvm {
+            message: "JVMTI hook class changed during installation".into(),
+        });
+    }
+    Ok(())
+}
