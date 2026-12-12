@@ -79,10 +79,15 @@ impl WorldCache {
             cache.lock().unwrap_or_else(|error| error.into_inner()).0 = None;
             return Ok(None);
         }
-        let key = game.call_object(level, "minecraft.level.dimension")?;
-        let location = game.call_object(&key, "minecraft.resource_key.location")?;
-        let dimension = game.external_object(&location, c"toString", "()Ljava/lang/String;")?;
-        let dimension = game.string(dimension)?;
+        let dimension = if game.legacy() {
+            let provider = game.field_object(level, "minecraft.level.provider")?;
+            legacy_dimension(game.field_int(&provider, "minecraft.world_provider.dimension_id")?)
+        } else {
+            let key = game.call_object(level, "minecraft.level.dimension")?;
+            let location = game.call_object(&key, "minecraft.resource_key.location")?;
+            let dimension = game.external_object(&location, c"toString", "()Ljava/lang/String;")?;
+            game.string(dimension)?
+        };
         let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(world) = &guard.0
             && same_target(game, &world.level, level)?
@@ -377,8 +382,112 @@ pub(crate) fn read_block(
     level: &JObject<'_>,
     pos: BlockPos,
 ) -> Result<BlockSample> {
+    if game.legacy() {
+        return read_legacy_block(game, level, pos);
+    }
     let reader = BlockReader::resolve(game)?;
     reader.read(game, level, pos, None)
+}
+
+/// 1.7.10 to 1.8.9: block and material queries replace block states, shapes and fluid states.
+pub(crate) fn read_legacy_block(
+    game: &mut Mapped<'_, '_>,
+    level: &JObject<'_>,
+    pos: BlockPos,
+) -> Result<BlockSample> {
+    game.frame(16, |game| {
+        let (block, replaceable, collision) = if game.has("minecraft.level.get_block") {
+            let xyz = [pos.x, pos.y, pos.z].map(JValue::Int);
+            let block =
+                game.call_object_args(level, "minecraft.level.get_block", &[INT; 3], &xyz)?;
+            let collision = game.call_object_args(
+                &block,
+                "minecraft.block.get_collision_bounding_box_from_pool",
+                &[JavaType::Object, INT, INT, INT],
+                &[JValue::from(level), xyz[0], xyz[1], xyz[2]],
+            )?;
+            (block, None, collision)
+        } else {
+            let pos_obj = new_block_pos(game, pos)?;
+            let state = game.call_object_args(
+                level,
+                "minecraft.level.get_block_state",
+                &[JavaType::Object],
+                &[JValue::from(&pos_obj)],
+            )?;
+            let block = game.call_object(&state, "minecraft.block_state.get_block")?;
+            let replaceable = game
+                .call(
+                    &block,
+                    "minecraft.block.is_replaceable",
+                    &[JavaType::Object; 2],
+                    ReturnType::Primitive(Primitive::Boolean),
+                    &[
+                        JValue::from(level).as_jni(),
+                        JValue::from(&pos_obj).as_jni(),
+                    ],
+                )?
+                .z()
+                .map_err(|error| map_local_jni_error(game.env, error))?;
+            let collision = game.call_object_args(
+                &block,
+                "minecraft.block.get_collision_bounding_box",
+                &[JavaType::Object; 3],
+                &[
+                    JValue::from(level),
+                    JValue::from(&pos_obj),
+                    JValue::from(&state),
+                ],
+            )?;
+            (block, Some(replaceable), collision)
+        };
+        let material = game.call_object(&block, "minecraft.block.get_material")?;
+        let air = game.static_object("minecraft.material.air")?;
+        let block_id = game.call_object(&block, "minecraft.block.get_description_id")?;
+        Ok(BlockSample {
+            block_id: game.string(block_id)?,
+            air: game.same_object(&material, &air)?,
+            replaceable: match replaceable {
+                Some(replaceable) => replaceable,
+                None => game.call_bool(&material, "minecraft.material.is_replaceable")?,
+            },
+            collision_empty: collision.is_null(),
+            fluid: game.call_bool(&material, "minecraft.material.is_liquid")?,
+        })
+    })
+}
+
+/// Legacy dimension ids as the resource locations of later versions.
+fn legacy_dimension(id: i32) -> String {
+    match id {
+        0 => "minecraft:overworld".to_owned(),
+        -1 => "minecraft:the_nether".to_owned(),
+        1 => "minecraft:the_end".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// `Entity.isRemoved`; the `isDead` field in 1.7.10 to 1.8.9.
+pub(crate) fn is_removed(game: &mut Mapped<'_, '_>, entity: &JObject<'_>) -> Result<bool> {
+    if game.legacy() {
+        game.field_bool(entity, "minecraft.entity.is_dead")
+    } else {
+        game.call_bool(entity, "minecraft.entity.is_removed")
+    }
+}
+
+fn face(index: i32) -> Result<Direction> {
+    [
+        Direction::Down,
+        Direction::Up,
+        Direction::North,
+        Direction::South,
+        Direction::West,
+        Direction::East,
+    ]
+    .get(index as usize)
+    .copied()
+    .ok_or_else(|| jvm_error("unknown block face"))
 }
 
 pub(crate) fn read_hit(
@@ -391,46 +500,70 @@ pub(crate) fn read_hit(
     if hit.is_null() {
         return Ok(Hit::Miss);
     }
-    let kind = game.call_object(hit, "minecraft.hit_result.get_type")?;
+    // 1.7.10 to 1.8.9: `MovingObjectPosition` exposes its content as fields.
+    let legacy = game.legacy();
+    let kind = if legacy {
+        game.field_object(hit, "minecraft.hit_result.type_of_hit")?
+    } else {
+        game.call_object(hit, "minecraft.hit_result.get_type")?
+    };
     let miss = game.static_object("minecraft.hit_result_type.miss")?;
-    if game.same_object(&kind, &miss)? {
+    if kind.is_null() || game.same_object(&kind, &miss)? {
         return Ok(Hit::Miss);
     }
-    let location = game.call_object(hit, "minecraft.hit_result.get_location")?;
+    let location = if legacy {
+        game.field_object(hit, "minecraft.hit_result.hit_vec")?
+    } else {
+        game.call_object(hit, "minecraft.hit_result.get_location")?
+    };
     let location = game.vec3(&location)?;
     let block = game.static_object("minecraft.hit_result_type.block")?;
     if game.same_object(&kind, &block)? {
-        let pos = game.call_object(hit, "minecraft.block_hit_result.get_block_pos")?;
-        let face = game.call_object(hit, "minecraft.block_hit_result.get_direction")?;
-        let direction = game.call_int(&face, "minecraft.direction.get_3d_data_value")?;
-        let face = [
-            Direction::Down,
-            Direction::Up,
-            Direction::North,
-            Direction::South,
-            Direction::West,
-            Direction::East,
-        ]
-        .get(direction as usize)
-        .copied()
-        .ok_or_else(|| jvm_error("unknown block face"))?;
+        if legacy && !game.has("minecraft.hit_result.get_block_pos") {
+            return Ok(Hit::Block {
+                pos: BlockPos {
+                    x: game.field_int(hit, "minecraft.hit_result.block_x")?,
+                    y: game.field_int(hit, "minecraft.hit_result.block_y")?,
+                    z: game.field_int(hit, "minecraft.hit_result.block_z")?,
+                },
+                face: face(game.field_int(hit, "minecraft.hit_result.side_hit")?)?,
+                location,
+                inside: false,
+            });
+        }
+        let (pos, side) = if legacy {
+            (
+                game.call_object(hit, "minecraft.hit_result.get_block_pos")?,
+                game.field_object(hit, "minecraft.hit_result.side_hit")?,
+            )
+        } else {
+            (
+                game.call_object(hit, "minecraft.block_hit_result.get_block_pos")?,
+                game.call_object(hit, "minecraft.block_hit_result.get_direction")?,
+            )
+        };
+        let direction = game.call_int(&side, "minecraft.direction.get_3d_data_value")?;
         return Ok(Hit::Block {
             pos: BlockPos {
                 x: game.call_int(&pos, "minecraft.block_pos.get_x")?,
                 y: game.call_int(&pos, "minecraft.block_pos.get_y")?,
                 z: game.call_int(&pos, "minecraft.block_pos.get_z")?,
             },
-            face,
+            face: face(direction)?,
             location,
-            inside: game.call_bool(hit, "minecraft.block_hit_result.is_inside")?,
+            inside: !legacy && game.call_bool(hit, "minecraft.block_hit_result.is_inside")?,
         });
     }
     let entity_type = game.static_object("minecraft.hit_result_type.entity")?;
     if !game.same_object(&kind, &entity_type)? {
         return Err(jvm_error("unknown hit type"));
     }
-    let entity = game.call_object(hit, "minecraft.entity_hit_result.get_entity")?;
-    if entity.is_null() || game.call_bool(&entity, "minecraft.entity.is_removed")? {
+    let entity = if legacy {
+        game.field_object(hit, "minecraft.hit_result.entity_hit")?
+    } else {
+        game.call_object(hit, "minecraft.entity_hit_result.get_entity")?
+    };
+    if entity.is_null() || is_removed(game, &entity)? {
         return Ok(Hit::Miss);
     }
     let entity_id = game.call_int(&entity, "minecraft.entity.get_id")?;

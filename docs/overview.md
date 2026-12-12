@@ -36,6 +36,35 @@ support — and validated in-game with `tests/ingame-harness`:
 | **1.21** | Validated | Validated | Validated | Validated | Validated |
 | **1.21.11** | Validated | Validated | Validated | Validated | Validated |
 
+### Legacy versions (1.7.10, 1.8, 1.8.9)
+
+`mc-mappings` `0.2.1` (`data_version` 5) maps seven configurations: Standard Vanilla and Standard
+Forge for 1.7.10, 1.8 and 1.8.9, plus Lunar 1.8.9. `Bridge::connect` detects them (these client jars
+ship no `version.json`, see [architecture.md](architecture.md#bootstrap-without-circular-resolution)).
+The API reads the MCP fields and helpers of those versions (`Mapped::legacy`): entity position,
+motion and riding fields, `MovingObjectPosition` fields, `ItemStack.stackSize`, `EnchantmentHelper`,
+`Potion.potionTypes`, block materials, `World.rayTraceBlocks`, `Timer.timerSpeed`, float options,
+`EntityPlayerSP.sendChatMessage`. This is validated on a 1.8.9 Lunar fixture
+([java21-host.md](testing/java21-host.md)), not in-game. Differences from 1.21:
+
+- Values keep their legacy form: dimensions are mapped from the dimension id
+  (`minecraft:overworld`, `minecraft:the_nether`, `minecraft:the_end`, else the number); entity
+  types are `EntityList` names (`Zombie`, `Player` for players); item and block ids, enchantments,
+  effects and attributes are translation keys (`item.swordDiamond`, `tile.stone`,
+  `enchantment.damage.all`, `potion.moveSpeed`, `generic.maxHealth`); unknown numeric ids are
+  returned as the number.
+- Concepts that did not exist read as their neutral value: `swimming`, `gliding`, `glowing` and
+  `Hit::Block.inside` are `false`, `attack_strength` is `1.0`, `item_cooldown` is `0.0`, offhand
+  slots are `None`. `Hand::Off` and swap button `40` are `InvalidArgument`.
+- Chat messages are limited to 100 UTF-16 units and sent as typed (commands included).
+- `camera`, `turn`, `Key::SwapOffhand`, and symbols missing in 1.7.10 (`use_on`, block-destroy
+  calls, `tab`, `set_sprinting`) fail with `BridgeError::Mapping` and `ResolveError::AbsentInVersion`;
+  nothing is guessed. Tick, frame and packet hooks are not validated on these versions.
+- Game-thread dispatch uses `IThreadListener.addScheduledTask` (1.8 and later). 1.7.10 has no
+  equivalent: operations work only when called on the client thread.
+- `jvm-link 0.2.0` only attaches to a Java 21 JVM; Standard Vanilla and Forge normally run these
+  versions on Java 8.
+
 ### Platform & toolchain requirements
 
 | Requirement | Value |
@@ -43,7 +72,7 @@ support — and validated in-game with `tests/ingame-harness`:
 | Operating system & arch | Windows x64 (`x86_64-pc-windows-msvc` — enforced at compile time) |
 | Host JVM | Java 21 |
 | Rust edition | 2024 |
-| Runtime dependencies | `jvm-link 0.2.0` (`features = ["jvmti"]`), `mc-mappings 0.1.1` (`data_version` 3), `serde_json 1` |
+| Runtime dependencies | `jvm-link 0.2.0` (`features = ["jvmti"]`), `mc-mappings 0.2.1` (`data_version` 5), `serde_json 1` |
 
 Unsupported configurations (such as Lunar + Forge, Quilt, NeoForge, or other Minecraft versions)
 are rejected explicitly during `Bridge::connect` with `BridgeError::UnsupportedEnvironment`.

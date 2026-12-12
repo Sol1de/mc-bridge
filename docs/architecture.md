@@ -68,10 +68,10 @@ java/
   enabling `ClassFileLoadHook` only for the duration of a targeted `RetransformClasses` call, and
   disabling the hook before closing the JVMTI session.
 
-### `mc-mappings` (`0.1.1`, `data_version` 3)
+### `mc-mappings` (`0.2.1`, `data_version` 5)
 
 - `mc-bridge` loads `Dataset::minecraft_v1()` once into a process-wide `OnceLock` and verifies
-  `data_version >= 2` (unit tests audit `data_version >= 3`).
+  `data_version >= 2` (unit tests audit `data_version >= 5`).
 - `Dataset::select(version, launcher, loader)` selects the profile for the detected environment.
   `mc-bridge` stores no hardcoded obfuscated names.
 - `Selection::class`, `field`, and `method` provide runtime names, JNI descriptors, and static
@@ -82,7 +82,13 @@ java/
 - For **version-specific-type symbols** (`entity.fall_distance`, `game_renderer.get_fov`,
   `item_cooldowns.get_cooldown_percent`, `move_entity_packet.get_y_rot` / `get_x_rot`),
   `MemberCache` inspects the resolved JNI descriptor and dispatches the matching JNI call and value
-  conversion.
+  conversion. The same applies to `blockable_event_loop.execute`, which returns the
+  `ListenableFuture` of `addScheduledTask` in 1.8 to 1.8.9 (dropped at once).
+- **1.7.10 to 1.8.9** map the symbols with an MCP equivalent plus legacy-only MCP fields and helpers
+  (`entity.pos_x`, `hit_result.type_of_hit`, `enchantment_helper`, …). `Mapped::legacy` (true when
+  `minecraft.entity.pos_x` exists in the session's version) selects the legacy code path of each
+  operation; `Mapped::has` picks between 1.7.10 and 1.8+ symbols. Any other symbol resolves to
+  `ResolveError::AbsentInVersion`, and the operation needing it fails with `BridgeError::Mapping`.
 
 ---
 
@@ -103,8 +109,17 @@ symbol. `src/runtime/probe.rs` avoids circularity in four steps:
      NeoForge (`net.neoforged.fml.loading.FMLLoader`)
    - Reads `version.json` (bounded to 64 KiB) via `getResourceAsStream` and parses the top-level
      `"id"` field with `serde_json`.
+   - **Legacy fallback (1.7.10 to 1.8.9, whose client jars ship no `version.json`):** when no
+     loader serves `version.json`, reads `Loader.MC_VERSION` from a legacy FML `Loader`
+     (`cpw.mods.fml.common.Loader` or `net.minecraftforge.fml.common.Loader`, found with
+     `findLoadedClass`), which also marks the loader as Forge: Forge's SRG names are the same in all
+     three versions. Otherwise, for every `mc-mappings` configuration, it looks for that
+     configuration's `minecraft.client` class among loaded classes and checks by reflection
+     (`getDeclaredMethod`, no class initialization) that it declares the mapped static
+     `get_instance` returning itself. Obfuscated names overlap between versions, so a bare class
+     name match is not enough.
    - Rejects conflicting loaders (Fabric + Forge), missing or conflicting `version.json` IDs, and
-     unsupported profiles (e.g., Lunar + Forge).
+     unsupported profiles (e.g., Lunar + Forge, Fabric before 1.21).
 3. **Select profile and locate the loaded `minecraft.client` class** — Resolves the runtime name of
    `minecraft.client` from `mc-mappings`, then inspects candidate classloaders using
    `ClassLoader.findLoadedClass(binaryName)`.
@@ -114,7 +129,8 @@ symbol. `src/runtime/probe.rs` avoids circularity in four steps:
    > `findLoadedClass` inspects only already-loaded classes while still rejecting genuine ambiguity
    > if two distinct `minecraft.client` classes are loaded.
 4. **Prove the defining classloader** — Calls `clientClass.getClassLoader()` and confirms that the
-   game classloader itself serves the same `version.json` ID, then pins it in `MemberCache`.
+   game classloader itself serves the same `version.json` ID (or, for a legacy version, no
+   `version.json` at all), then pins it in `MemberCache`.
 
 ---
 

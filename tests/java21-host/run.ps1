@@ -62,7 +62,7 @@ if ($HookProof) {
     return
 }
 
-& "$JavaHome\bin\javac.exe" -d $outputDir "$PSScriptRoot\SessionHost.java" "$PSScriptRoot\PlayerFixture.java"
+& "$JavaHome\bin\javac.exe" -d $outputDir "$PSScriptRoot\SessionHost.java" "$PSScriptRoot\PlayerFixture.java" "$PSScriptRoot\LegacyFixture.java"
 if ($LASTEXITCODE -ne 0) { throw 'Technical Java host compilation failed' }
 
 & "$JavaHome\bin\java.exe" -Xcheck:jni -cp $outputDir SessionHost "$projectRoot\target\$profile\mc_bridge_session_host.dll" $outputDir

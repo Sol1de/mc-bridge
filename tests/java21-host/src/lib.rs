@@ -28,6 +28,7 @@ use runtime::{backend::Backend, hooks::bytecode, jni::members, probe};
 mod actions_fixture;
 mod hook_proof;
 mod inventory_fixture;
+mod legacy_fixture;
 #[path = "player.rs"]
 mod player_fixture;
 mod world_fixture;

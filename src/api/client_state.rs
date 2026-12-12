@@ -47,6 +47,7 @@ pub struct GameOptions {
 const VOID: ReturnType = ReturnType::Primitive(Primitive::Void);
 const RIGHT_CLICK_DELAY: &str = "minecraft.client.right_click_delay";
 const MISS_TIME: &str = "minecraft.client.miss_time";
+const TIMER_SPEED: &str = "minecraft.delta_tracker_timer.timer_speed";
 
 impl Session {
     /// Reads the main camera and the effective FOV from its last world render.
@@ -98,9 +99,23 @@ impl Session {
             let active = game.call_object(player, "minecraft.living_entity.get_active_effects")?;
             let mut effects = Vec::new();
             game.each(&active, 16, |game, entry| {
-                let holder = game.call_object(entry, "minecraft.mob_effect_instance.get_effect")?;
+                let id = if game.legacy() {
+                    // Potion ids name the effect through `Potion.getName` (`potion.moveSpeed`).
+                    let id = game.call_int(entry, "minecraft.mob_effect_instance.get_effect")?;
+                    let potion = game.static_array_element("minecraft.potion.potion_types", id)?;
+                    if potion.is_null() {
+                        id.to_string()
+                    } else {
+                        let name = game.call_object(&potion, "minecraft.potion.get_name")?;
+                        game.string(name)?
+                    }
+                } else {
+                    let holder =
+                        game.call_object(entry, "minecraft.mob_effect_instance.get_effect")?;
+                    registered_name(game, &holder)?
+                };
                 effects.push(Effect {
-                    id: registered_name(game, &holder)?,
+                    id,
                     amplifier: game
                         .call_int(entry, "minecraft.mob_effect_instance.get_amplifier")?,
                     duration_ticks: game
@@ -160,6 +175,10 @@ impl Session {
     /// Returns the main-hand item's cooldown fraction at the current tick.
     pub fn item_cooldown(&self) -> Result<Option<f32>> {
         self.with_player(|game, _, player| {
+            if game.legacy() {
+                // 1.7.10 to 1.8.9 have no item cooldowns.
+                return Ok(0.0);
+            }
             let cooldowns = game.call_object(player, "minecraft.player.get_cooldowns")?;
             let item = game.call_object(player, "minecraft.living_entity.get_main_hand_item")?;
             game.members
@@ -209,6 +228,9 @@ impl Session {
             hooks.check_tick_error(env, members)?;
             let mut game = Mapped { env, members };
             let timer = game.field_object(client, "minecraft.client.timer")?;
+            if game.legacy() {
+                return game.field_float(&timer, TIMER_SPEED);
+            }
             Ok(BASE_MS_PER_TICK / game.field_float(&timer, MS_PER_TICK)?)
         })
     }
@@ -219,6 +241,12 @@ impl Session {
         let hooks = self.timing_hooks.clone();
         let backend = self.backend.clone();
         self.with_game_thread(move |env, members, client| {
+            if (Mapped { env, members }).legacy() {
+                // `Timer.timerSpeed` scales ticks directly; the world has no tick rate manager.
+                let mut game = Mapped { env, members };
+                let timer = game.field_object(client, "minecraft.client.timer")?;
+                return game.write_fields(&timer, Primitive::Float, [(TIMER_SPEED, scale.into())]);
+            }
             let state = hooks.acquire(&backend, env, members, TimingHook::Tick)?;
             let mut game = Mapped { env, members };
             let timer = game.field_object(client, "minecraft.client.timer")?;
@@ -259,6 +287,14 @@ impl Session {
         self.with_game_thread(|env, members, client| {
             let mut game = Mapped { env, members };
             let options = game.field_object(client, "minecraft.client.options")?;
+            if game.legacy() {
+                let mut float = |symbol| game.field_float(&options, symbol).map(f64::from);
+                return Ok(GameOptions {
+                    sensitivity: float("minecraft.options.mouse_sensitivity")?,
+                    fov_degrees: float("minecraft.options.fov_setting")?.round() as i32,
+                    gamma: float("minecraft.options.gamma_setting")?,
+                });
+            }
             let sensitivity = option_value(&mut game, &options, "minecraft.options.sensitivity")?;
             let fov = option_value(&mut game, &options, "minecraft.options.fov")?;
             let gamma = option_value(&mut game, &options, "minecraft.options.gamma")?;
@@ -290,6 +326,13 @@ impl Session {
         self.with_game_thread(move |env, members, client| {
             let mut game = Mapped { env, members };
             let options = game.field_object(client, "minecraft.client.options")?;
+            if game.legacy() {
+                return game.write_fields(
+                    &options,
+                    Primitive::Float,
+                    [("minecraft.options.gamma_setting", (gamma as f32).into())],
+                );
+            }
             let option = game.call_object(&options, "minecraft.options.gamma")?;
             let value = game
                 .env
@@ -312,7 +355,28 @@ impl Session {
     /// Sends a chat message or a slash-prefixed command through the play connection.
     pub fn send_chat(&self, message: String) -> Result<Option<()>> {
         let (symbol, prefix_len) = chat_payload(&message)?;
-        self.with_player(move |game, client, _| {
+        self.with_player(move |game, client, player| {
+            if game.legacy() {
+                // `sendChatMessage` sends chat and commands alike, cut by servers at 100 characters.
+                if message.encode_utf16().count() > 100 {
+                    return Err(BridgeError::invalid(
+                        "message",
+                        "must contain at most 100 UTF-16 units in this Minecraft version",
+                    ));
+                }
+                let text = game
+                    .env
+                    .new_string(&message)
+                    .map_err(|error| map_local_jni_error(game.env, error))?;
+                game.call(
+                    player,
+                    "minecraft.local_player.send_chat_message",
+                    &[JavaType::Object],
+                    VOID,
+                    &[JValue::Object(text.as_ref()).as_jni()],
+                )?;
+                return Ok(Some(()));
+            }
             let connection = game.call_object(client, "minecraft.client.get_connection")?;
             if connection.is_null() {
                 return Ok(None);
@@ -353,7 +417,15 @@ fn each_attribute(
     let values = game.external_object(&map, c"values", "()Ljava/util/Collection;")?;
     game.each(&values, 16, |game, entry| {
         let holder = game.call_object(entry, "minecraft.attribute_instance.get_attribute")?;
-        let id = registered_name(game, &holder)?;
+        let id = if game.legacy() {
+            let id = game.call_object(
+                &holder,
+                "minecraft.attribute.get_attribute_unlocalized_name",
+            )?;
+            game.string(id)?
+        } else {
+            registered_name(game, &holder)?
+        };
         visit(game, entry, id)
     })
 }

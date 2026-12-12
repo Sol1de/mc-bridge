@@ -91,6 +91,9 @@ impl Session {
             let mut game = Mapped { env, members };
             let options = game.field_object(client, "minecraft.client.options")?;
             let binding = binding(&mut game, &options, key)?;
+            if game.legacy() {
+                return legacy_physical_key(&mut game, &binding);
+            }
             let bound = game.field_object(&binding, "minecraft.key_mapping.key")?;
             let mut code = game.call_int(&bound, "minecraft.input_constants_key.get_value")?;
             if code < 0 {
@@ -191,7 +194,40 @@ pub(crate) fn set_key(
 ) -> Result<()> {
     let options = game.field_object(client, "minecraft.client.options")?;
     let binding = binding(game, &options, key)?;
+    if game.legacy() {
+        // 1.7.10 to 1.8.9 have no toggle bindings: the state is the `pressed` field.
+        return game.write_fields(
+            &binding,
+            Primitive::Boolean,
+            [("minecraft.key_mapping.down", down.into())],
+        );
+    }
     game.set_key_down(&binding, down)
+}
+
+/// LWJGL 2: keyboard codes are positive, mouse buttons are stored as `button - 100`.
+fn legacy_physical_key(game: &mut Mapped<'_, '_>, binding: &JObject<'_>) -> Result<bool> {
+    let code = game.field_int(binding, "minecraft.key_mapping.key")?;
+    let (class, method, code) = match code {
+        1..=255 => (c"org/lwjgl/input/Keyboard", c"isKeyDown", code),
+        -100..=-85 => (c"org/lwjgl/input/Mouse", c"isButtonDown", code + 100),
+        _ => return Ok(false),
+    };
+    let class = game
+        .members
+        .class_by_runtime_name(game.env, class.to_str().expect("ASCII class name"))?;
+    let down = game
+        .env
+        .call_static_method(
+            &class,
+            jstr(method),
+            msig("(I)Z").method_signature(),
+            &[code.into()],
+        )
+        .and_then(|value| value.z())
+        .map_err(|error| map_local_jni_error(game.env, error));
+    game.env.delete_local_ref(class);
+    down
 }
 
 fn validate_key(key: Key) -> Result<()> {

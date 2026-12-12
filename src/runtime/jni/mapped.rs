@@ -7,7 +7,7 @@ use crate::{
 };
 use jvm_link::jni::{
     Env,
-    objects::{JObject, JString, JValue, JValueOwned},
+    objects::{JObject, JObjectArray, JString, JValue, JValueOwned},
     signature::{JavaType, Primitive, ReturnType},
     sys::jvalue,
 };
@@ -113,13 +113,27 @@ impl<'local> Mapped<'_, 'local> {
     }
 
     pub(crate) fn execute(&mut self, client: &JObject<'_>, task: &JObject<'_>) -> Result<()> {
-        self.call(
+        let symbol = "minecraft.blockable_event_loop.execute";
+        // 1.8 to 1.8.9 `addScheduledTask` returns a `ListenableFuture` the bridge does not use.
+        let void = self.members.returns_void(symbol)?;
+        let ret = if void {
+            ReturnType::Primitive(Primitive::Void)
+        } else {
+            ReturnType::Object
+        };
+        let value = self.call(
             client,
-            "minecraft.blockable_event_loop.execute",
+            symbol,
             &[JavaType::Object],
-            ReturnType::Primitive(Primitive::Void),
+            ret,
             &[JValue::from(task).as_jni()],
         )?;
+        if !void {
+            let future = value
+                .l()
+                .map_err(|error| map_local_jni_error(self.env, error))?;
+            self.env.delete_local_ref(future);
+        }
         Ok(())
     }
 
@@ -257,16 +271,51 @@ impl<'local> Mapped<'_, 'local> {
             .map_err(|error| map_local_jni_error(self.env, error))
     }
 
+    /// Minecraft 1.7.10 to 1.8.9: MCP fields replace many accessors (`spec/catalog.md`).
+    pub(crate) fn legacy(&self) -> bool {
+        self.members.is_symbol_in_version("minecraft.entity.pos_x")
+    }
+
+    pub(crate) fn has(&self, symbol: &str) -> bool {
+        self.members.is_symbol_in_version(symbol)
+    }
+
     pub(crate) fn static_object(&mut self, symbol: &str) -> Result<JObject<'local>> {
-        let field = self.members.field(
-            self.env,
-            symbol,
-            ExpectedField::static_field(JavaType::Object),
-        )?;
+        self.static_reference(symbol, JavaType::Object)
+    }
+
+    /// Element `index` of the static object array `symbol`, or null when out of bounds.
+    pub(crate) fn static_array_element(
+        &mut self,
+        symbol: &str,
+        index: i32,
+    ) -> Result<JObject<'local>> {
+        let array = self.static_reference(symbol, JavaType::Array)?;
+        require_object(&array, symbol)?;
+        let array = self
+            .env
+            .cast_local::<JObjectArray>(array)
+            .map_err(|error| map_local_jni_error(self.env, error))?;
+        let length = array
+            .len(self.env)
+            .map_err(|error| map_local_jni_error(self.env, error))?;
+        let element = if usize::try_from(index).is_ok_and(|index| index < length) {
+            array.get_element(self.env, index as usize)
+        } else {
+            Ok(JObject::null())
+        };
+        self.env.delete_local_ref(array);
+        element.map_err(|error| map_local_jni_error(self.env, error))
+    }
+
+    fn static_reference(&mut self, symbol: &str, ty: JavaType) -> Result<JObject<'local>> {
+        let field = self
+            .members
+            .field(self.env, symbol, ExpectedField::static_field(ty))?;
         let owner = self.members.field_owner_class(self.env, &field)?;
         let result = unsafe {
             self.env
-                .get_static_field_unchecked(&owner, field.static_id(symbol)?, JavaType::Object)
+                .get_static_field_unchecked(&owner, field.static_id(symbol)?, ty)
         };
         self.env.delete_local_ref(owner);
         result

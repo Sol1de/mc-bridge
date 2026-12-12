@@ -97,6 +97,13 @@ impl MemberCache {
             .exists_in(symbol, &self.selection.configuration.minecraft_version)
     }
 
+    /// Returns whether the mapped method `symbol` returns `void` in the session's version.
+    pub(crate) fn returns_void(&self, symbol: &str) -> Result<bool> {
+        Ok(resolve_method_mapping(self.selection, symbol)?
+            .descriptor
+            .ends_with(")V"))
+    }
+
     /// Returns `(cached_classes, cached_fields, cached_methods)` counts (for diagnostics/tests).
     #[allow(dead_code)] // Used by technical host tests.
     pub(crate) fn stats(&self) -> (usize, usize, usize) {
@@ -840,6 +847,13 @@ mod tests {
         ("1.21.11", Launcher::Standard, Loader::Forge),
         ("1.21.11", Launcher::Lunar, Loader::None),
         ("1.21.11", Launcher::Lunar, Loader::Fabric),
+        ("1.7.10", Launcher::Standard, Loader::None),
+        ("1.7.10", Launcher::Standard, Loader::Forge),
+        ("1.8", Launcher::Standard, Loader::None),
+        ("1.8", Launcher::Standard, Loader::Forge),
+        ("1.8.9", Launcher::Standard, Loader::None),
+        ("1.8.9", Launcher::Standard, Loader::Forge),
+        ("1.8.9", Launcher::Lunar, Loader::None),
     ];
 
     const SYMBOLS_MD: &str = include_str!("../../../../docs/reference/symbols.md");
@@ -859,11 +873,11 @@ mod tests {
     }
 
     #[test]
-    fn audit_all_spec_symbols_resolve_across_all_ten_matrix_configurations() {
+    fn audit_all_spec_symbols_resolve_across_all_matrix_configurations() {
         let ds = dataset().expect("dataset loads");
         assert!(
-            ds.data_version.get() >= 3,
-            "expected mc-mappings data_version >= 3, got {}",
+            ds.data_version.get() >= 5,
+            "expected mc-mappings data_version >= 5, got {}",
             ds.data_version.get()
         );
 
@@ -902,13 +916,14 @@ mod tests {
             );
             assert!(catalog_classes.contains(cls));
         }
+        // 8 classes exist in 1.7.10 to 1.8.9 only (checked with the legacy-only symbols below).
         assert_eq!(
             ds.catalog.classes.len(),
-            spec_common_classes.len() + expected_scoped_classes.len()
+            spec_common_classes.len() + expected_scoped_classes.len() + 8
         );
 
-        // Verify every scoped symbol in mc-mappings matches docs/reference/symbols.md
-        // (8 in 1.21 only, 12 in 1.21.11 only = 20 total).
+        // Verify every symbol scoped to one of 1.21 / 1.21.11 matches docs/reference/symbols.md
+        // (8 in 1.21 only, 12 in 1.21.11 only = 20 total); other scopes only add legacy versions.
         let expected_121_only: HashSet<&str> = [
             "minecraft.set_entity_motion_packet.get_xa",
             "minecraft.set_entity_motion_packet.get_ya",
@@ -939,19 +954,31 @@ mod tests {
         .collect();
         let mut actual_121_only = HashSet::new();
         let mut actual_12111_only = HashSet::new();
+        let mut legacy_only = 0usize;
         for scope in &ds.catalog.scoped {
-            match scope.minecraft_versions.as_slice() {
-                [v] if v == "1.21" => {
-                    assert!(actual_121_only.insert(scope.id.as_str()));
+            let in_121 = scope.minecraft_versions.iter().any(|v| v == "1.21");
+            let in_12111 = scope.minecraft_versions.iter().any(|v| v == "1.21.11");
+            match (in_121, in_12111) {
+                (true, false) => assert!(actual_121_only.insert(scope.id.as_str())),
+                (false, true) => assert!(actual_12111_only.insert(scope.id.as_str())),
+                (true, true) => {}
+                (false, false) => {
+                    let short = &scope.id.as_str()["minecraft.".len()..];
+                    assert!(
+                        SYMBOLS_MD.contains(&format!("`{short}`")),
+                        "docs/reference/symbols.md missing legacy-only symbol {short}"
+                    );
+                    legacy_only += 1;
                 }
-                [v] if v == "1.21.11" => {
-                    assert!(actual_12111_only.insert(scope.id.as_str()));
-                }
-                other => panic!("unexpected version scope for {}: {other:?}", scope.id),
             }
         }
         assert_eq!(actual_121_only, expected_121_only);
         assert_eq!(actual_12111_only, expected_12111_only);
+        assert_eq!(
+            legacy_only,
+            8 + 31 + 20,
+            "legacy-only classes, fields and methods"
+        );
 
         // Verify the total member count in docs/reference/symbols.md's common table matches
         // the common (non-scoped, non-version-specific-type) field + method count.
@@ -970,14 +997,14 @@ mod tests {
         assert_eq!(spec_common_members, 252);
 
         // Verify Lunar + Forge and unsupported versions remain rejected.
-        for v in ["1.21", "1.21.11"] {
+        for v in ["1.21", "1.21.11", "1.8.9"] {
             assert!(matches!(
                 ds.select(v, Launcher::Lunar, Loader::Forge),
                 Err(ResolveError::UnsupportedConfiguration { .. })
             ));
         }
 
-        // Verify exact counts and JNI descriptor parseability on all 10 matrix configurations.
+        // Verify exact counts and JNI descriptor parseability on all 17 matrix configurations.
         for &(version, launcher, loader) in MATRIX {
             let selection = ds
                 .select(version, launcher, loader)
@@ -1046,13 +1073,28 @@ mod tests {
             match version {
                 "1.21" => {
                     assert_eq!((classes, fields, methods), (77, 90, 175));
-                    assert_eq!(absent_scoped, 12); // 2 classes + 10 methods (1.21.11-only)
+                    // 2 classes + 10 methods (1.21.11-only), 59 legacy-only symbols
+                    assert_eq!(absent_scoped, 12 + 59);
                 }
                 "1.21.11" => {
                     assert_eq!((classes, fields, methods), (79, 90, 177));
-                    assert_eq!(absent_scoped, 8); // 8 methods (1.21-only)
+                    assert_eq!(absent_scoped, 8 + 59); // 8 methods (1.21-only), 59 legacy-only
                 }
+                // MCP-era versions: every symbol without an MCP equivalent is absent.
+                "1.8.9" => assert_eq!((classes, fields, methods), (59, 97, 106)),
+                "1.8" => assert_eq!((classes, fields, methods), (59, 97, 105)),
+                "1.7.10" => assert_eq!((classes, fields, methods), (53, 98, 78)),
                 other => panic!("unexpected version {other}"),
+            }
+
+            // Only fall_distance of the 5 version-specific-type symbols exists before 1.21.
+            if !version.starts_with("1.21") {
+                let fall = resolve_field_mapping(selection, SYM_ENTITY_FALL_DISTANCE).unwrap();
+                assert_eq!(
+                    classify_fall_distance(&fall).unwrap(),
+                    FallDistanceType::Float
+                );
+                continue;
             }
 
             // Verify all 5 version-specific-type symbols classify cleanly on every configuration.

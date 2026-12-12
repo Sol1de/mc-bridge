@@ -3,15 +3,19 @@ use crate::{
     api::player::{component_text, profile_name, read_entity, read_mode, read_uuid},
     runtime::{
         jni::mapped::Mapped,
-        world_cache::{BlockReader, WorldCache, new_vec3, read_block, read_hit},
+        probe::map_local_jni_error,
+        world_cache::{
+            BlockReader, WorldCache, is_removed, new_vec3, read_block, read_hit, read_legacy_block,
+        },
     },
 };
 use jvm_link::jni::{
     objects::{JObject, JValue},
-    signature::{JavaType, Primitive},
+    signature::{JavaType, Primitive, ReturnType},
 };
 
 const INT: JavaType = JavaType::Primitive(Primitive::Int);
+const BOOLEAN: JavaType = JavaType::Primitive(Primitive::Boolean);
 
 /// Identity of the client world observed by this session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,7 +161,7 @@ impl Session {
             let player_id = game.call_int(player, "minecraft.entity.get_id")?;
             let mut snapshots = Vec::new();
             game.each(&all, 96, |game, entity| {
-                if !game.call_bool(entity, "minecraft.entity.is_removed")? {
+                if !is_removed(game, entity)? {
                     let id = game.call_int(entity, "minecraft.entity.get_id")?;
                     let handle = WorldCache::handle(cache, game, entity, id)?;
                     snapshots.push(read_entity(game, entity, handle, legacy)?);
@@ -165,7 +169,7 @@ impl Session {
                 Ok(())
             })?;
             if !snapshots.iter().any(|entity| entity.entity_id == player_id)
-                && !game.call_bool(player, "minecraft.entity.is_removed")?
+                && !is_removed(game, player)?
             {
                 let handle = WorldCache::handle(cache, game, player, player_id)?;
                 snapshots.push(read_entity(game, player, handle, legacy)?);
@@ -201,7 +205,7 @@ impl Session {
             } else {
                 WorldCache::matches_entity(cache, game, handle, entity)?
             };
-            if !matches || game.call_bool(entity, "minecraft.entity.is_removed")? {
+            if !matches || is_removed(game, entity)? {
                 WorldCache::remove_entity(cache, handle.entity_id);
                 return Ok(None);
             }
@@ -242,7 +246,11 @@ impl Session {
             ));
         }
         self.with_world(move |game, _, level, _, _| {
-            let reader = BlockReader::resolve(game)?;
+            let reader = if game.legacy() {
+                None
+            } else {
+                Some(BlockReader::resolve(game)?)
+            };
             let mut samples = Vec::with_capacity((2 * radius + 1).pow(3) as usize);
             game.frame(32, |game| {
                 let mut block_ids = Vec::with_capacity(8);
@@ -250,7 +258,12 @@ impl Session {
                     for z in center.z - radius..=center.z + radius {
                         for x in center.x - radius..=center.x + radius {
                             let pos = BlockPos { x, y, z };
-                            let sample = reader.read(game, level, pos, Some(&mut block_ids))?;
+                            let sample = match &reader {
+                                Some(reader) => {
+                                    reader.read(game, level, pos, Some(&mut block_ids))?
+                                }
+                                None => read_legacy_block(game, level, pos)?,
+                            };
                             samples.push((pos, sample));
                         }
                     }
@@ -272,6 +285,32 @@ impl Session {
         self.with_world(move |game, _, level, player, world| {
             let start = new_vec3(game, from)?;
             let end = new_vec3(game, to)?;
+            if game.legacy() {
+                // (start, end, stopOnLiquid, ignoreBlockWithoutBoundingBox, returnLastUncollidableBlock)
+                let hit = game
+                    .call(
+                        level,
+                        "minecraft.level.ray_trace_blocks",
+                        &[
+                            JavaType::Object,
+                            JavaType::Object,
+                            BOOLEAN,
+                            BOOLEAN,
+                            BOOLEAN,
+                        ],
+                        ReturnType::Object,
+                        &[
+                            JValue::from(&start).as_jni(),
+                            JValue::from(&end).as_jni(),
+                            JValue::from(fluids).as_jni(),
+                            JValue::from(!blocks).as_jni(),
+                            JValue::from(false).as_jni(),
+                        ],
+                    )?
+                    .l()
+                    .map_err(|error| map_local_jni_error(game.env, error))?;
+                return read_hit(game, &hit, level, player, world);
+            }
             let block_mode = game.static_object(if blocks {
                 "minecraft.clip_context_block.outline"
             } else {

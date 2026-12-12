@@ -1,12 +1,14 @@
 # `mc-mappings` Symbol Appendix
 
 Complete catalog of every semantic `mc-mappings` identifier used by `mc-bridge`, provided by
-`mc-mappings` `0.1.1` (`data_version` 3, `schema_version` 2) across all ten supported
-configurations.
+`mc-mappings` `0.2.1` (`data_version` 5, `schema_version` 2) across all ten supported 1.21 and
+1.21.11 configurations. The 1.7.10, 1.8 and 1.8.9 configurations resolve only the subset with an
+MCP equivalent plus the legacy-only symbols below (see `mc-mappings` `spec/catalog.md`); every
+other symbol is `AbsentInVersion` there.
 
 > **Automated audit:** This file is compiled into the Rust unit test suite
 > (`src/runtime/jni/members/cache.rs`, test
-> `audit_all_spec_symbols_resolve_across_all_ten_matrix_configurations`), which verifies that every
+> `audit_all_spec_symbols_resolve_across_all_matrix_configurations`), which verifies that every
 > class and member listed below resolves with a valid JNI descriptor across all ten profiles and
 > matches `mc-mappings`'s catalog counts exactly.
 
@@ -54,6 +56,29 @@ expected and checked via `MemberCache::is_symbol_in_version`):
   - `position_move_rotation` (class): `.position`, `.y_rot`, `.x_rot`
   - `entity_position_sync_packet` (class): `.id`, `.values`, `.on_ground`
   - `client_packet_listener.handle_entity_position_sync`
+- **Minecraft `1.7.10` to `1.8.9` only (8 classes, 31 fields, 20 methods):** MCP
+  fields that later versions expose through accessors, and the MCP helpers that replace missing
+  concepts. `Mapped::legacy` selects these paths.
+  - classes: `world_provider`, `entity_list`, `item_entity`, `enchantment_helper`, `enchantment`, `potion`, `material`, `attribute`
+  - `level.provider`, `level.get_block` (1.7.10 only), `level.ray_trace_blocks`
+  - `world_provider.dimension_id`
+  - `entity.pos_x`, `entity.pos_y`, `entity.pos_z`, `entity.motion_x`, `entity.motion_y`, `entity.motion_z`, `entity.on_ground_flag`, `entity.is_dead`, `entity.riding_entity`, `entity.bounding_box` (1.7.10 only)
+  - `item_stack.stack_size`
+  - `player.inventory`, `player.capabilities`, `player.is_using_item`, `player.get_item_in_use_count`
+  - `multi_player_game_mode.current_game_type`, `multi_player_game_mode.is_hitting_block`
+  - `hit_result.type_of_hit`, `hit_result.hit_vec`, `hit_result.entity_hit`, `hit_result.side_hit`, `hit_result.block_x` (1.7.10 only), `hit_result.block_y` (1.7.10 only), `hit_result.block_z` (1.7.10 only), `hit_result.get_block_pos` (1.8+)
+  - `potion.potion_types`, `potion.get_name`
+  - `enchantment.enchantments_list`, `enchantment.get_name`
+  - `material.air`, `material.is_liquid`, `material.is_replaceable`
+  - `delta_tracker_timer.timer_speed`
+  - `options.mouse_sensitivity`, `options.fov_setting`, `options.gamma_setting`
+  - `entity_list.get_entity_string`
+  - `enchantment_helper.get_enchantments`
+  - `inventory.get_item_stack`
+  - `local_player.drop_one_item`, `local_player.send_chat_message`
+  - `block.get_material`, `block.is_replaceable` (1.8+), `block.get_collision_bounding_box` (1.8+), `block.get_collision_bounding_box_from_pool` (1.7.10 only)
+  - `user.get_player_id`
+  - `attribute.get_attribute_unlocalized_name`
 
 ---
 

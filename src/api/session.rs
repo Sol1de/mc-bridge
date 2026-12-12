@@ -201,9 +201,19 @@ impl Session {
             let mut game = Mapped { env, members };
             let user = game.call_object(client, "minecraft.client.get_user")?;
             let name = game.call_object(&user, "minecraft.user.get_name")?;
+            let name = game.string(name)?;
+            if game.legacy() {
+                // `Session.getPlayerID`: the UUID as hex, with or without dashes.
+                let id = game.call_object(&user, "minecraft.user.get_player_id")?;
+                let id = game.string(id)?;
+                let uuid = parse_uuid(&id).ok_or_else(|| BridgeError::Jvm {
+                    message: format!("invalid player id: {id}"),
+                })?;
+                return Ok(UserInfo { name, uuid });
+            }
             let uuid = game.call_object(&user, "minecraft.user.get_profile_id")?;
             Ok(UserInfo {
-                name: game.string(name)?,
+                name,
                 uuid: crate::api::player::read_uuid(&mut game, &uuid)?,
             })
         })
@@ -356,11 +366,30 @@ impl std::fmt::Debug for Session {
     }
 }
 
+fn parse_uuid(id: &str) -> Option<u128> {
+    let hex = id.replace('-', "");
+    (hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| u128::from_str_radix(&hex, 16).ok())
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::backend::FakeBackend;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn legacy_player_ids_parse_with_or_without_dashes() {
+        let uuid = 0x069a79f444e94726a5befca90e38aaf5;
+        assert_eq!(parse_uuid("069a79f444e94726a5befca90e38aaf5"), Some(uuid));
+        assert_eq!(
+            parse_uuid("069a79f4-44e9-4726-a5be-fca90e38aaf5"),
+            Some(uuid)
+        );
+        assert_eq!(parse_uuid("Player123"), None);
+        assert_eq!(parse_uuid("+69a79f444e94726a5befca90e38aaf5"), None);
+    }
     #[test]
     fn session_is_send_and_sync() {
         fn check<T: Send + Sync>() {}
