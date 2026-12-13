@@ -46,6 +46,16 @@ jobs:
         run: ./.github/scripts/validate.ps1 -BuildProfile '${{ matrix.profile }}'
       - name: Java 21 host with checked JNI
         run: ./.github/scripts/java21-host.ps1 -BuildProfile '${{ matrix.profile }}'
+      - name: Upload JVM crash reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jvm-crash-${{ matrix.profile }}
+          path: |
+            hs_err_pid*.log
+            replay_pid*.log
+          if-no-files-found: ignore
+          retention-days: 14
 
   publish:
     name: Publish to crates.io and tag
