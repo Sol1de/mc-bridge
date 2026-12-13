@@ -72,6 +72,10 @@ fn mapping_plan() -> String {
     let mut plan = String::new();
     for configuration in &dataset.configurations {
         let version = &configuration.minecraft_version;
+        // Hooks are only proven on 1.21 and 1.21.11 (docs/overview.md, legacy versions).
+        if !matches!(version.as_str(), "1.21" | "1.21.11") {
+            continue;
+        }
         let selection = dataset
             .select(version, configuration.launcher, configuration.loader)
             .unwrap();
