@@ -20,6 +20,15 @@ ticks/s at scale `1.0`, and all `Frame.partial_tick` values in `[0.0, 1.0)`:
 | **1.21** | Pass | Pass | Pass | Pass | Pass |
 | **1.21.11** | Pass | Pass | Pass | Pass | Pass |
 
+### Legacy versions
+
+Standard Vanilla 1.8.9 and Lunar 1.8.9 pass the same campaign (18 in-world checks, no skips). On
+these versions the harness expects 19 input bindings and `BridgeError::Mapping` from `camera`,
+`turn` and `subscribe_packets(EntityMotion | EntityPosition)`. Both run on Java 21 (`jvm-link`
+rejects other JVMs with `UnsupportedJavaVersion`): the vanilla client was started with a JDK 21
+`java`, and Lunar, which runs 1.8.9 on Java 17, was restarted with its own arguments under its
+bundled Zulu 21. 1.7.10, 1.8 and Forge are not validated in-game.
+
 The harness exercises 66 of the 69 public functions in-game; the remaining 3 trivial accessors
 (`EntityHandle::entity_id`, `Subscription::is_active`, `Session::is_connected`) are covered by the
 Rust unit tests and [java21-host.md](java21-host.md).
@@ -44,6 +53,9 @@ Output: `target/release/mc_bridge_ingame_harness.dll` (or `target/debug/mc_bridg
    external Windows DLL loader (not shipped in this repository).
 4. `DllMain` (`DLL_PROCESS_ATTACH`) spawns a background watcher thread immediately without blocking
    under the OS loader lock.
+5. Delete any previous `run.json` before loading a new copy: the watcher runs the command it finds
+   first, and a leftover `shutdown` stops it at once. Windows returns the already loaded module for
+   the same path, so load each rebuilt DLL from a new file name.
 
 ---
 

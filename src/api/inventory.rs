@@ -67,7 +67,7 @@ impl Session {
     pub fn select_hotbar_slot(&self, slot: u8) -> Result<Option<()>> {
         validate_hotbar_slot(slot)?;
         self.with_world(move |game, _, _, player, _| {
-            let inventory = game.call_object(player, "minecraft.player.get_inventory")?;
+            let inventory = player_inventory(game, player)?;
             game.write_fields(
                 &inventory,
                 Primitive::Int,
@@ -107,10 +107,40 @@ impl Session {
             }
             let container_id =
                 game.field_int(&menu, "minecraft.abstract_container_menu.container_id")?;
+            let symbol = "minecraft.multi_player_game_mode.handle_inventory_mouse_click";
+            if game.legacy() {
+                // `windowClick(windowId, slot, button, mode, player)` returns the clicked stack.
+                if action == ClickAction::Swap && button == 40 {
+                    return Err(BridgeError::invalid(
+                        "button",
+                        "this Minecraft version has no offhand",
+                    ));
+                }
+                let mode = match action {
+                    ClickAction::Pickup => 0,
+                    ClickAction::QuickMove => 1,
+                    ClickAction::Swap => 2,
+                    ClickAction::Throw => 4,
+                };
+                let stack = game.call_object_args(
+                    &game_mode,
+                    symbol,
+                    &[INT, INT, INT, INT, JavaType::Object],
+                    &[
+                        JValue::Int(container_id),
+                        JValue::Int(slot),
+                        JValue::Int(i32::from(button)),
+                        JValue::Int(mode),
+                        JValue::from(player),
+                    ],
+                )?;
+                game.env.delete_local_ref(stack);
+                return Ok(Some(()));
+            }
             let click_type = game.static_object(action.symbol())?;
             game.call(
                 &game_mode,
-                "minecraft.multi_player_game_mode.handle_inventory_mouse_click",
+                symbol,
                 &[INT, INT, INT, JavaType::Object, JavaType::Object],
                 VOID,
                 &[
@@ -153,6 +183,16 @@ impl Session {
     /// Drops the selected hotbar item (or entire stack) through `LocalPlayer.drop`.
     pub fn drop(&self, entire_stack: bool) -> Result<Option<()>> {
         self.with_world(move |game, _, _, player, _| {
+            if game.legacy() {
+                let item = game.call_object_args(
+                    player,
+                    "minecraft.local_player.drop_one_item",
+                    &[JavaType::Primitive(Primitive::Boolean)],
+                    &[JValue::from(entire_stack)],
+                )?;
+                game.env.delete_local_ref(item);
+                return Ok(());
+            }
             game.call(
                 player,
                 "minecraft.local_player.drop",
@@ -201,8 +241,20 @@ fn validate_click_slot_args(slot: i32, button: u8, action: ClickAction) -> Resul
     Ok(())
 }
 
+/// `Player.getInventory`; the `inventory` field in 1.7.10 to 1.8.9.
+fn player_inventory<'local>(
+    game: &mut Mapped<'_, 'local>,
+    player: &JObject<'_>,
+) -> Result<JObject<'local>> {
+    if game.legacy() {
+        game.field_object(player, "minecraft.player.inventory")
+    } else {
+        game.call_object(player, "minecraft.player.get_inventory")
+    }
+}
+
 fn read_inventory(game: &mut Mapped<'_, '_>, player: &JObject<'_>) -> Result<InventorySnapshot> {
-    let inventory = game.call_object(player, "minecraft.player.get_inventory")?;
+    let inventory = player_inventory(game, player)?;
     let selected = game.field_int(&inventory, "minecraft.inventory.selected")?;
     let selected_hotbar_slot = u8::try_from(selected)
         .ok()
@@ -251,7 +303,13 @@ fn read_menu(game: &mut Mapped<'_, '_>, player: &JObject<'_>) -> Result<Option<M
         Ok(())
     })?;
     let carried = game.frame(32, |game| {
-        let stack = game.call_object(&menu, "minecraft.abstract_container_menu.get_carried")?;
+        // 1.7.10 to 1.8.9 carry the stack in the player inventory.
+        let stack = if game.legacy() {
+            let inventory = player_inventory(game, player)?;
+            game.call_object(&inventory, "minecraft.inventory.get_item_stack")?
+        } else {
+            game.call_object(&menu, "minecraft.abstract_container_menu.get_carried")?
+        };
         read_item(game, &stack)
     })?;
     Ok(Some(MenuSnapshot {

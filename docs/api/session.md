@@ -72,7 +72,8 @@ loaded `minecraft.client` class and its defining classloader, and opens a `Sessi
   `Session::disconnect()`.
 - **Out of world:** Works on any screen (title screen or in-world).
 - **Errors:** Returns `UnsupportedEnvironment` for unknown, ambiguous, or unsupported environments
-  (e.g. Quilt, NeoForge, Lunar + Forge, conflicting `version.json`, or multiple loaded
+  (e.g. Quilt, NeoForge, Lunar + Forge, Fabric before 1.21, conflicting `version.json`, no
+  `version.json` nor recognizable legacy client, or multiple loaded
   `minecraft.client` classes); `Jvm` if no host JVM is present or cleanup fails.
 - **Symbols:** `client`
 

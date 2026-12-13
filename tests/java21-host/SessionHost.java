@@ -496,6 +496,32 @@ public final class SessionHost {
         }
     }
 
+    /** Legacy client class whose static no-argument `getter` returns a new instance of itself. */
+    private static byte[] legacyClient(String internalName, String getter) {
+        return new ClassFileBuilder(internalName)
+                .returnNewObject(ClassFileBuilder.ACC_PUBLIC | ClassFileBuilder.ACC_STATIC,
+                        getter, "()L" + internalName + ";", internalName)
+                .build();
+    }
+
+    /** Legacy Forge: FML `Loader` with `MC_VERSION` on the boot loader, SRG client on the game loader. */
+    private static ClassLoader legacyForge(ClassLoader app, String fmlLoader, String mcVersion) {
+        ClassLoader boot = customLoader(app, null, Map.of(fmlLoader,
+                new ClassFileBuilder(fmlLoader)
+                        .field(ClassFileBuilder.ACC_PUBLIC | ClassFileBuilder.ACC_STATIC,
+                                "MC_VERSION", "Ljava/lang/String;")
+                        .build()));
+        try {
+            preload(boot, fmlLoader).getField("MC_VERSION").set(null, mcVersion);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+        ClassLoader game = loaderWith(boot, null,
+                "net/minecraft/client/Minecraft", "net/minecraft/client/Session");
+        preload(game, "net/minecraft/client/Minecraft");
+        return game;
+    }
+
     private static String versionJson(String id) {
         return "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"stable\":true}";
     }
@@ -715,6 +741,40 @@ public final class SessionHost {
         assertSupported("1.21.11 lunar fabric", new ClassLoader[]{lunarFab12111Game},
                 "1.21.11", "lunar", "fabric", "net/minecraft/class_320");
 
+        // Legacy 1.7.10 to 1.8.9: no version.json. Vanilla and Lunar are identified by their
+        // client class and its static getter; a loaded decoy with another version's client name
+        // (1.7.10 "bao") but no matching getter must not count.
+        ClassLoader std189Vanilla = customLoader(app, null,
+                Map.of("ave", legacyClient("ave", "A")), "bao", "avm");
+        preload(std189Vanilla, "ave");
+        preload(std189Vanilla, "bao");
+        assertSupported("1.8.9 standard none", new ClassLoader[]{std189Vanilla},
+                "1.8.9", "standard", "none", "avm");
+
+        ClassLoader lunar189Boot = loaderWith(app, null, "com/moonsworth/lunar/genesis/Genesis");
+        ClassLoader lunar189Game = customLoader(lunar189Boot, null,
+                Map.of("net/minecraft/client/Minecraft",
+                        legacyClient("net/minecraft/client/Minecraft", "getMinecraft")),
+                "net/minecraft/client/Session");
+        preload(lunar189Game, "net/minecraft/client/Minecraft");
+        assertSupported("1.8.9 lunar none", new ClassLoader[]{lunar189Game},
+                "1.8.9", "lunar", "none", "net/minecraft/client/Session");
+
+        // Legacy Forge runs SRG names shared by 1.7.10 to 1.8.9: the version is FML Loader.MC_VERSION.
+        assertSupported("1.8 standard forge", new ClassLoader[]{legacyForge(app,
+                        "net/minecraftforge/fml/common/Loader", "1.8")},
+                "1.8", "standard", "forge", "net/minecraft/client/Session");
+        assertSupported("1.7.10 standard forge", new ClassLoader[]{legacyForge(app,
+                        "cpw/mods/fml/common/Loader", "1.7.10")},
+                "1.7.10", "standard", "forge", "net/minecraft/client/Session");
+
+        // Fabric is not targeted before 1.21.
+        ClassLoader fab189 = customLoader(app, null, Map.of("ave", legacyClient("ave", "A")),
+                "net/fabricmc/loader/api/FabricLoader");
+        preload(fab189, "ave");
+        assertUnsupported("1.8.9 standard fabric", new ClassLoader[]{fab189},
+                true, "1.8.9", "standard", "fabric", "mc-mappings", "");
+
         // 2. Unsupported & ambiguous environments must be rejected with clear diagnostics.
         // Lunar + Forge (1.21 & 1.21.11)
         assertUnsupported("1.21 lunar forge",
@@ -837,6 +897,7 @@ public final class SessionHost {
         var playerFixtures = java.nio.file.Path.of(args[1]).resolve("player");
         PlayerFixture.run(playerFixtures, "1.21");
         PlayerFixture.run(playerFixtures, "1.21.11");
+        LegacyFixture.run(playerFixtures);
 
         System.out.println("mc-bridge Java 21 session, environment & member cache host passed; JVM remains alive");
     }

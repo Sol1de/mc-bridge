@@ -152,6 +152,9 @@ impl Session {
             ));
         }
         self.with_player(move |game, client, _| {
+            const TURN: &str = "minecraft.mouse_handler.turn_player";
+            // Before the deltas: 1.8.9 and older map them as ints but have no turnPlayer.
+            game.members.require_method(TURN)?;
             let mouse = game.field_object(client, "minecraft.client.mouse_handler")?;
             let dx = "minecraft.mouse_handler.accumulated_dx";
             let dy = "minecraft.mouse_handler.accumulated_dy";
@@ -165,7 +168,7 @@ impl Session {
             // Use one nominal game tick for the smooth-camera time step.
             let result = game.call(
                 &mouse,
-                "minecraft.mouse_handler.turn_player",
+                TURN,
                 &[JavaType::Primitive(Primitive::Double)],
                 VOID,
                 &[JValue::Double(0.05).as_jni()],
@@ -194,6 +197,13 @@ impl Session {
     /// Sets the client-side on-ground flag.
     pub fn set_on_ground(&self, on_ground: bool) -> Result<Option<()>> {
         self.with_player(move |game, _, player| {
+            if game.legacy() {
+                return game.write_fields(
+                    player,
+                    Primitive::Boolean,
+                    [("minecraft.entity.on_ground_flag", on_ground.into())],
+                );
+            }
             set_flag(game, player, "minecraft.entity.set_on_ground", on_ground)
         })
     }
@@ -252,9 +262,9 @@ impl Session {
         })
     }
 
-    /// Minecraft 1.21 ships the authlib whose `GameProfile` uses `getName`/`getId` accessors.
+    /// Every version before 1.21.11 ships the authlib whose `GameProfile` uses `getName`/`getId`.
     pub(crate) fn legacy_profile(&self) -> bool {
-        self.environment().minecraft_version == "1.21"
+        self.environment().minecraft_version != "1.21.11"
     }
 
     pub(crate) fn with_player<T: Send + 'static>(
@@ -297,6 +307,30 @@ fn read_player<'local>(
     legacy_profile: bool,
 ) -> Result<PlayerSnapshot> {
     let food = game.call_object(player, "minecraft.player.get_food_data")?;
+    if game.legacy() {
+        // 1.7.10 to 1.8.9: no attack cooldown; capabilities, use and game mode are fields.
+        let abilities = game.field_object(player, "minecraft.player.capabilities")?;
+        let mode = game.field_object(
+            controller,
+            "minecraft.multi_player_game_mode.current_game_type",
+        )?;
+        return Ok(PlayerSnapshot {
+            entity: read_entity(game, player, handle, legacy_profile)?,
+            max_health: game.call_float(player, "minecraft.living_entity.get_max_health")?,
+            fall_distance: game.members.read_entity_fall_distance(game.env, player)?,
+            food: game.call_int(&food, "minecraft.food_data.get_food_level")?,
+            saturation: game.call_float(&food, "minecraft.food_data.get_saturation_level")?,
+            using_item: game.call_bool(player, "minecraft.player.is_using_item")?,
+            use_ticks_remaining: game.call_int(player, "minecraft.player.get_item_in_use_count")?,
+            game_mode: read_mode(game, &mode)?.ok_or_else(|| BridgeError::Jvm {
+                message: "missing local player game mode".to_owned(),
+            })?,
+            flying: game.field_bool(&abilities, "minecraft.abilities.flying")?,
+            may_fly: game.field_bool(&abilities, "minecraft.abilities.mayfly")?,
+            instabuild: game.field_bool(&abilities, "minecraft.abilities.instabuild")?,
+            attack_strength: 1.0,
+        });
+    }
     let abilities = game.call_object(player, "minecraft.player.get_abilities")?;
     let attack_strength = game
         .call(
@@ -347,6 +381,9 @@ pub(crate) fn read_mode(game: &mut Mapped<'_, '_>, mode: &JObject<'_>) -> Result
         ("minecraft.game_type.adventure", GameMode::Adventure),
         ("minecraft.game_type.spectator", GameMode::Spectator),
     ] {
+        if !game.has(symbol) {
+            continue;
+        }
         let constant = game.static_object(symbol)?;
         if game.same_object(mode, &constant)? {
             return Ok(Some(value));
@@ -396,6 +433,9 @@ pub(crate) fn read_entity(
     handle: crate::EntityHandle,
     legacy_profile: bool,
 ) -> Result<EntitySnapshot> {
+    if game.legacy() {
+        return read_legacy_entity(game, player, handle, legacy_profile);
+    }
     game.frame(32, |game| {
         let uuid = game.call_object(player, "minecraft.entity.get_uuid")?;
         let uuid = read_uuid(game, &uuid)?;
@@ -438,18 +478,7 @@ pub(crate) fn read_entity(
                 yaw: game.call_float(player, "minecraft.entity.get_y_rot")?,
                 pitch: game.call_float(player, "minecraft.entity.get_x_rot")?,
             },
-            aabb: Aabb {
-                min: Vec3 {
-                    x: game.field_double(&aabb, "minecraft.aabb.min_x")?,
-                    y: game.field_double(&aabb, "minecraft.aabb.min_y")?,
-                    z: game.field_double(&aabb, "minecraft.aabb.min_z")?,
-                },
-                max: Vec3 {
-                    x: game.field_double(&aabb, "minecraft.aabb.max_x")?,
-                    y: game.field_double(&aabb, "minecraft.aabb.max_y")?,
-                    z: game.field_double(&aabb, "minecraft.aabb.max_z")?,
-                },
-            },
+            aabb: read_aabb(game, &aabb)?,
             eye_height: game.call_float(player, "minecraft.entity.get_eye_height")?,
             tick_count: game.field_int(player, "minecraft.entity.tick_count")?,
             alive: game.call_bool(player, "minecraft.entity.is_alive")?,
@@ -477,6 +506,142 @@ pub(crate) fn read_entity(
     })
 }
 
+/// 1.7.10 to 1.8.9: position, motion, rotation and riding are fields; no swimming, gliding,
+/// glowing or offhand.
+fn read_legacy_entity(
+    game: &mut Mapped<'_, '_>,
+    entity: &JObject<'_>,
+    handle: crate::EntityHandle,
+    legacy_profile: bool,
+) -> Result<EntitySnapshot> {
+    game.frame(32, |game| {
+        let uuid = game.call_object(entity, "minecraft.entity.get_uuid")?;
+        let uuid = read_uuid(game, &uuid)?;
+        let is_player = game.is_instance(entity, "minecraft.player")?;
+        let type_id = game
+            .call_static(
+                "minecraft.entity_list.get_entity_string",
+                &[JavaType::Object],
+                ReturnType::Object,
+                &[JValue::from(entity).as_jni()],
+            )?
+            .l()
+            .map_err(|error| map_local_jni_error(game.env, error))?;
+        // EntityList has no name for players.
+        let type_id = if !type_id.is_null() {
+            game.string(type_id)?
+        } else if is_player {
+            "Player".to_owned()
+        } else {
+            "unknown".to_owned()
+        };
+        let aabb = if game.has("minecraft.entity.get_bounding_box") {
+            game.call_object(entity, "minecraft.entity.get_bounding_box")?
+        } else {
+            game.field_object(entity, "minecraft.entity.bounding_box")?
+        };
+        let custom_name = if game.has("minecraft.entity.get_custom_name") {
+            let name = game.call_object(entity, "minecraft.entity.get_custom_name")?;
+            Some(game.string(name)?).filter(|name| !name.is_empty())
+        } else {
+            None
+        };
+        let profile_name = if is_player {
+            let profile = game.call_object(entity, "minecraft.player.get_game_profile")?;
+            Some(profile_name(game, &profile, legacy_profile)?)
+        } else {
+            None
+        };
+        let living = game.is_instance(entity, "minecraft.living_entity")?;
+        let vehicle = game.field_object(entity, "minecraft.entity.riding_entity")?;
+        let vehicle_id = if vehicle.is_null() {
+            None
+        } else {
+            Some(game.call_int(&vehicle, "minecraft.entity.get_id")?)
+        };
+        let vector = |game: &mut Mapped<'_, '_>, [x, y, z]: [&str; 3]| -> Result<Vec3> {
+            Ok(Vec3 {
+                x: game.field_double(entity, x)?,
+                y: game.field_double(entity, y)?,
+                z: game.field_double(entity, z)?,
+            })
+        };
+        Ok(EntitySnapshot {
+            handle,
+            entity_id: handle.entity_id(),
+            uuid,
+            type_id,
+            position: vector(
+                game,
+                [
+                    "minecraft.entity.pos_x",
+                    "minecraft.entity.pos_y",
+                    "minecraft.entity.pos_z",
+                ],
+            )?,
+            previous_position: vector(
+                game,
+                [
+                    "minecraft.entity.xo",
+                    "minecraft.entity.yo",
+                    "minecraft.entity.zo",
+                ],
+            )?,
+            velocity: vector(
+                game,
+                [
+                    "minecraft.entity.motion_x",
+                    "minecraft.entity.motion_y",
+                    "minecraft.entity.motion_z",
+                ],
+            )?,
+            rotation: Rotation {
+                yaw: game.field_float(entity, "minecraft.entity.y_rot")?,
+                pitch: game.field_float(entity, "minecraft.entity.x_rot")?,
+            },
+            aabb: read_aabb(game, &aabb)?,
+            eye_height: game.call_float(entity, "minecraft.entity.get_eye_height")?,
+            tick_count: game.field_int(entity, "minecraft.entity.tick_count")?,
+            alive: game.call_bool(entity, "minecraft.entity.is_alive")?,
+            on_ground: game.field_bool(entity, "minecraft.entity.on_ground_flag")?,
+            sneaking: game.call_bool(entity, "minecraft.entity.is_shift_key_down")?,
+            sprinting: game.call_bool(entity, "minecraft.entity.is_sprinting")?,
+            swimming: false,
+            gliding: false,
+            invisible: game.call_bool(entity, "minecraft.entity.is_invisible")?,
+            glowing: false,
+            custom_name,
+            profile_name,
+            health: living
+                .then(|| game.call_float(entity, "minecraft.living_entity.get_health"))
+                .transpose()?,
+            absorption: living
+                .then(|| game.call_float(entity, "minecraft.living_entity.get_absorption_amount"))
+                .transpose()?,
+            hurt_time: living
+                .then(|| game.field_int(entity, "minecraft.living_entity.hurt_time"))
+                .transpose()?,
+            equipment: living.then(|| read_equipment(game, entity)).transpose()?,
+            vehicle_id,
+        })
+    })
+}
+
+fn read_aabb(game: &mut Mapped<'_, '_>, aabb: &JObject<'_>) -> Result<Aabb> {
+    Ok(Aabb {
+        min: Vec3 {
+            x: game.field_double(aabb, "minecraft.aabb.min_x")?,
+            y: game.field_double(aabb, "minecraft.aabb.min_y")?,
+            z: game.field_double(aabb, "minecraft.aabb.min_z")?,
+        },
+        max: Vec3 {
+            x: game.field_double(aabb, "minecraft.aabb.max_x")?,
+            y: game.field_double(aabb, "minecraft.aabb.max_y")?,
+            z: game.field_double(aabb, "minecraft.aabb.max_z")?,
+        },
+    })
+}
+
 fn read_equipment(game: &mut Mapped<'_, '_>, player: &JObject<'_>) -> Result<EquipmentInfo> {
     Ok(EquipmentInfo {
         main_hand: read_equipment_slot(game, player, "minecraft.equipment_slot.mainhand")?,
@@ -495,6 +660,29 @@ pub(crate) fn read_equipment_slot(
     entity: &JObject<'_>,
     slot: &str,
 ) -> Result<Option<ItemStackInfo>> {
+    if game.legacy() {
+        // `getEquipmentInSlot(int)`: 0 held item, 1 to 4 armor from feet to head; no offhand.
+        let Some(index) = [
+            "minecraft.equipment_slot.mainhand",
+            "minecraft.equipment_slot.feet",
+            "minecraft.equipment_slot.legs",
+            "minecraft.equipment_slot.chest",
+            "minecraft.equipment_slot.head",
+        ]
+        .iter()
+        .position(|candidate| *candidate == slot) else {
+            return Ok(None);
+        };
+        return game.frame(16, |game| {
+            let stack = game.call_object_args(
+                entity,
+                "minecraft.living_entity.get_item_by_slot",
+                &[JavaType::Primitive(Primitive::Int)],
+                &[JValue::Int(index as i32)],
+            )?;
+            read_item(game, &stack)
+        });
+    }
     game.frame(16, |game| {
         let key = game.static_object(slot)?;
         let stack = game.call_object_args(
@@ -511,6 +699,9 @@ pub(crate) fn read_item(
     game: &mut Mapped<'_, '_>,
     stack: &JObject<'_>,
 ) -> Result<Option<ItemStackInfo>> {
+    if game.legacy() {
+        return read_legacy_item(game, stack);
+    }
     if stack.is_null() || game.call_bool(stack, "minecraft.item_stack.is_empty")? {
         return Ok(None);
     }
@@ -532,6 +723,61 @@ pub(crate) fn read_item(
     Ok(Some(ItemStackInfo {
         item_id: game.string(item_id)?,
         count: game.call_int(stack, "minecraft.item_stack.get_count")?,
+        damage: game.call_int(stack, "minecraft.item_stack.get_damage_value")?,
+        max_damage: game.call_int(stack, "minecraft.item_stack.get_max_damage")?,
+        enchantments,
+    }))
+}
+
+/// 1.7.10 to 1.8.9: empty slots are null, the count is `stackSize` and enchantments are numeric
+/// ids named by `Enchantment.getName` (a translation key such as `enchantment.damage.all`).
+fn read_legacy_item(
+    game: &mut Mapped<'_, '_>,
+    stack: &JObject<'_>,
+) -> Result<Option<ItemStackInfo>> {
+    if stack.is_null() {
+        return Ok(None);
+    }
+    let count = game.field_int(stack, "minecraft.item_stack.stack_size")?;
+    if count <= 0 {
+        return Ok(None);
+    }
+    let item = game.call_object(stack, "minecraft.item_stack.get_item")?;
+    let item_id = game.call_object(&item, "minecraft.item.get_description_id")?;
+    let levels = game
+        .call_static(
+            "minecraft.enchantment_helper.get_enchantments",
+            &[JavaType::Object],
+            ReturnType::Object,
+            &[JValue::from(stack).as_jni()],
+        )?
+        .l()
+        .map_err(|error| map_local_jni_error(game.env, error))?;
+    let entries = game.external_object(&levels, c"entrySet", "()Ljava/util/Set;")?;
+    let mut enchantments = Vec::new();
+    game.each(&entries, 8, |game, entry| {
+        let int = |game: &mut Mapped<'_, '_>, accessor| -> Result<i32> {
+            let boxed = game.external_object(entry, accessor, "()Ljava/lang/Object;")?;
+            game.external(&boxed, c"intValue", "()I")?
+                .i()
+                .map_err(|error| map_local_jni_error(game.env, error))
+        };
+        let id = int(game, c"getKey")?;
+        let level = int(game, c"getValue")?;
+        let enchantment =
+            game.static_array_element("minecraft.enchantment.enchantments_list", id)?;
+        let name = if enchantment.is_null() {
+            id.to_string()
+        } else {
+            let name = game.call_object(&enchantment, "minecraft.enchantment.get_name")?;
+            game.string(name)?
+        };
+        enchantments.push((name, level));
+        Ok(())
+    })?;
+    Ok(Some(ItemStackInfo {
+        item_id: game.string(item_id)?,
+        count,
         damage: game.call_int(stack, "minecraft.item_stack.get_damage_value")?,
         max_damage: game.call_int(stack, "minecraft.item_stack.get_max_damage")?,
         enchantments,

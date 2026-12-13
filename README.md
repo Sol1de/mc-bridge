@@ -2,7 +2,7 @@
 
 Minecraft façade for native Rust code running inside a Java 21 JVM on Windows x64, built on
 [jvm-link](https://github.com/Sol1de/jvm-link) (`0.2.0`, with `jvmti`) and
-[mc-mappings](https://github.com/Sol1de/mc-mappings) (`0.1.1`, `data_version` 3).
+[mc-mappings](https://github.com/Sol1de/mc-mappings) (`0.3.0`, `data_version` 6).
 
 `mc-bridge` exposes owned Rust values only — no `JNIEnv`, raw JNI handles, `jobject`, class loaders,
 or obfuscated names ever cross the public API. It covers session lifecycle, game-thread dispatch,
@@ -45,6 +45,17 @@ Every public operation is implemented and validated in-game across all ten confi
 | --- | :---: | :---: | :---: | :---: | :---: |
 | **1.21** | Supported | Supported | Supported | Supported | Supported |
 | **1.21.11** | Supported | Supported | Supported | Supported | Supported |
+| **1.7.10, 1.8** | Partial | — | Partial | — | — |
+| **1.8.9** | Partial | — | Partial | Partial | — |
+
+**Partial (1.7.10 to 1.8.9):** `Bridge::connect` detects these versions, and world, entity,
+player, inventory, hit, block, action, input and client-state operations read the MCP fields and
+helpers of those versions (validated in-game on Standard Vanilla and Lunar 1.8.9 run on Java 21).
+Not available there: `camera`, `turn`, the offhand (`Hand::Off`, `Key::SwapOffhand`), the
+`EntityMotion` and `EntityPosition` packet kinds, and game-thread dispatch on 1.7.10.
+Ids are the legacy ones (`tile.stone`, `item.swordDiamond`, `Zombie`, `potion.moveSpeed`). See
+[overview.md](docs/overview.md#legacy-versions-17-10-18-189). `jvm-link` still only attaches to a
+Java 21 JVM.
 
 Platform target: **Windows x64** (`x86_64-pc-windows-msvc`), **Java 21**. Other targets fail at
 compile time.

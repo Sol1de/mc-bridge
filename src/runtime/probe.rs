@@ -1,12 +1,12 @@
 use crate::{BridgeError, Environment, Result, runtime::backend::describe_throwable};
 use jvm_link::jni::{
     self, Env,
-    objects::{JByteArray, JClass, JObject, JObjectArray},
+    objects::{JByteArray, JClass, JObject, JObjectArray, JString},
     refs::Global,
     signature::{RuntimeFieldSignature, RuntimeMethodSignature},
     strings::JNIStr,
 };
-use mc_mappings::{ClassId, Dataset, Launcher, Loader, ResolveError, Selection};
+use mc_mappings::{ClassId, Dataset, Launcher, Loader, MethodId, ResolveError, Selection};
 use std::{ffi::CStr, sync::OnceLock};
 
 /// Bootstrap probe class names (binary dotted names for `Class.forName(..., false, loader)`).
@@ -19,7 +19,13 @@ const FABRIC_MARKER: &str = "net.fabricmc.loader.api.FabricLoader";
 const FORGE_MARKER: &str = "net.minecraftforge.fml.loading.FMLLoader";
 const QUILT_MARKER: &str = "org.quiltmc.loader.api.QuiltLoader";
 const NEOFORGE_MARKER: &str = "net.neoforged.fml.loading.FMLLoader";
+/// FML `Loader` of legacy Forge (1.7.10, then 1.8 to 1.8.9), holding `MC_VERSION`.
+const LEGACY_FORGE_LOADERS: &[&str] = &[
+    "cpw.mods.fml.common.Loader",
+    "net.minecraftforge.fml.common.Loader",
+];
 const PROOF_CLIENT_SYMBOL: &str = "minecraft.client";
+const PROOF_INSTANCE_SYMBOL: &str = "minecraft.client.get_instance";
 const VERSION_RESOURCE: &str = "version.json";
 const MAX_VERSION_JSON_BYTES: usize = 64 * 1024;
 
@@ -37,6 +43,8 @@ struct ProbeReport {
     quilt: bool,
     neoforge: bool,
     versions: Vec<String>,
+    /// No `version.json` was found: the version comes from legacy FML or the client class.
+    legacy: bool,
 }
 
 pub(crate) fn dataset() -> Result<&'static Dataset> {
@@ -109,7 +117,8 @@ fn resolve_detected_environment(
         [] => {
             return Err(BridgeError::UnsupportedEnvironment {
                 detected: None,
-                reason: "could not find Minecraft version.json resource on any classloader"
+                reason: "could not determine the Minecraft version: no version.json, legacy \
+                         Forge loader or known client class on any classloader"
                     .to_owned(),
             });
         }
@@ -200,6 +209,20 @@ pub(crate) fn detect_and_prove(env: &mut Env<'_>) -> Result<DetectedSession> {
         }
     }
 
+    // 1.7.10 to 1.8.9 client jars ship no version.json.
+    if report.versions.is_empty() {
+        report.legacy = true;
+        for loader in &loaders {
+            if let Some(version) = read_legacy_forge_version(env, loader)? {
+                report.forge = true;
+                report.versions.push(version);
+            }
+        }
+        if report.versions.is_empty() {
+            report.versions = fingerprint_versions(env, &loaders)?;
+        }
+    }
+
     let (raw_version, environment, selection) = resolve_detected_environment(&report)?;
     let client_id: ClassId = PROOF_CLIENT_SYMBOL
         .parse()
@@ -272,9 +295,11 @@ pub(crate) fn detect_and_prove(env: &mut Env<'_>) -> Result<DetectedSession> {
     };
 
     // Prove the game classloader itself serves the same version.json (prevents pairing
-    // version.json from one unrelated classloader with a class from another).
+    // version.json from one unrelated classloader with a class from another), or none at all
+    // for a legacy version.
     let loader_version = read_version_id(env, &game_loader)?;
-    if loader_version.as_deref() != Some(raw_version.as_str()) {
+    let expected_version = (!report.legacy).then_some(raw_version.as_str());
+    if loader_version.as_deref() != expected_version {
         env.delete_local_ref(game_loader);
         return Err(BridgeError::UnsupportedEnvironment {
             detected: Some(environment),
@@ -604,6 +629,144 @@ fn try_load_class<'local>(
     }
 }
 
+/// Reads `Loader.MC_VERSION` from a legacy FML `Loader` already loaded by `loader`
+/// (`findLoadedClass` never defines a second copy from the system classpath).
+fn read_legacy_forge_version<'local>(
+    env: &mut Env<'local>,
+    loader: &JObject<'local>,
+) -> Result<Option<String>> {
+    for name in LEGACY_FORGE_LOADERS {
+        let Some(class) = find_loaded_class(env, loader, name)? else {
+            continue;
+        };
+        let version = env
+            .get_static_field(
+                &class,
+                jstr(c"MC_VERSION"),
+                fsig("Ljava/lang/String;").field_signature(),
+            )
+            .and_then(|value| value.l())
+            .and_then(|value| env.cast_local::<JString>(value))
+            .and_then(|value| {
+                let version = (!value.is_null())
+                    .then(|| value.try_to_string(env))
+                    .transpose();
+                env.delete_local_ref(value);
+                version
+            })
+            .map_err(|e| map_local_jni_error(env, e));
+        env.delete_local_ref(class);
+        if let Some(version) = version? {
+            return Ok(Some(version));
+        }
+    }
+    Ok(None)
+}
+
+/// Versions whose mapped `minecraft.client` class is loaded and declares the mapped static
+/// `get_instance`. Runtime names differ per version, except legacy Forge (SRG), which
+/// `read_legacy_forge_version` identifies first.
+fn fingerprint_versions<'local>(
+    env: &mut Env<'local>,
+    loaders: &[JObject<'local>],
+) -> Result<Vec<String>> {
+    let dataset = dataset()?;
+    let client_id: ClassId = PROOF_CLIENT_SYMBOL.parse().expect("valid class identifier");
+    let instance_id: MethodId = PROOF_INSTANCE_SYMBOL
+        .parse()
+        .expect("valid method identifier");
+    let mut versions: Vec<String> = Vec::new();
+    for configuration in &dataset.configurations {
+        let version = &configuration.minecraft_version;
+        if versions.contains(version) {
+            continue;
+        }
+        let Ok(selection) = dataset.select(version, configuration.launcher, configuration.loader)
+        else {
+            continue;
+        };
+        let (Ok(client), Ok(instance)) =
+            (selection.class(&client_id), selection.method(&instance_id))
+        else {
+            continue;
+        };
+        let binary = internal_to_binary_name(client.runtime_name);
+        for loader in loaders {
+            let Some(class) = find_loaded_class(env, loader, &binary)? else {
+                continue;
+            };
+            let matches =
+                declares_static_getter(env, &class, instance.runtime_name, &instance.descriptor);
+            env.delete_local_ref(class);
+            if matches? {
+                versions.push(version.clone());
+                break;
+            }
+        }
+    }
+    Ok(versions)
+}
+
+/// Whether `class` declares a static no-argument method `name` returning the class named by
+/// `descriptor` (`()L<name>;`). Uses reflection so a wrong candidate is never initialized.
+fn declares_static_getter(
+    env: &mut Env<'_>,
+    class: &JClass<'_>,
+    name: &str,
+    descriptor: &str,
+) -> Result<bool> {
+    let Some(returned) = descriptor
+        .strip_prefix("()L")
+        .and_then(|rest| rest.strip_suffix(';'))
+    else {
+        return Ok(false);
+    };
+    let result = env.with_local_frame(8, |env| -> jni::errors::Result<bool> {
+        let jname = env.new_string(name)?;
+        let params = env.new_object_array(0, jstr(c"java/lang/Class"), JObject::null())?;
+        let method = env
+            .call_method(
+                class,
+                jstr(c"getDeclaredMethod"),
+                msig("(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;")
+                    .method_signature(),
+                &[(&jname).into(), (&params).into()],
+            )?
+            .l()?;
+        let modifiers = env
+            .call_method(
+                &method,
+                jstr(c"getModifiers"),
+                msig("()I").method_signature(),
+                &[],
+            )?
+            .i()?;
+        let return_type = env
+            .call_method(
+                &method,
+                jstr(c"getReturnType"),
+                msig("()Ljava/lang/Class;").method_signature(),
+                &[],
+            )?
+            .l()?;
+        let return_name = env
+            .cast_local::<JClass>(return_type)?
+            .get_name(env)?
+            .try_to_string(env)?;
+        const STATIC: i32 = 0x0008; // java.lang.reflect.Modifier.STATIC
+        Ok(modifiers & STATIC != 0 && return_name == internal_to_binary_name(returned))
+    });
+    match result {
+        Ok(matches) => Ok(matches),
+        // NoSuchMethodException or a linkage failure: not this candidate's client class.
+        Err(jni::errors::Error::JavaException) => {
+            env.exception_clear();
+            Ok(false)
+        }
+        Err(error) => Err(map_local_jni_error(env, error)),
+    }
+}
+
 fn read_version_id(env: &mut Env<'_>, loader: &JObject<'_>) -> Result<Option<String>> {
     let resource_name = env
         .new_string(VERSION_RESOURCE)
@@ -738,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_all_ten_matrix_configurations_and_alias() {
+    fn resolves_all_matrix_configurations_and_alias() {
         let matrix = [
             (
                 "1.21",
@@ -839,6 +1002,70 @@ mod tests {
                 Loader::Fabric,
                 "net/minecraft/class_310",
             ),
+            // Legacy: obfuscated Vanilla, SRG Forge, MCP Lunar.
+            (
+                "1.7.10",
+                false,
+                false,
+                false,
+                Launcher::Standard,
+                Loader::None,
+                "bao",
+            ),
+            (
+                "1.7.10",
+                false,
+                false,
+                true,
+                Launcher::Standard,
+                Loader::Forge,
+                "net/minecraft/client/Minecraft",
+            ),
+            (
+                "1.8",
+                false,
+                false,
+                false,
+                Launcher::Standard,
+                Loader::None,
+                "bsu",
+            ),
+            (
+                "1.8",
+                false,
+                false,
+                true,
+                Launcher::Standard,
+                Loader::Forge,
+                "net/minecraft/client/Minecraft",
+            ),
+            (
+                "1.8.9",
+                false,
+                false,
+                false,
+                Launcher::Standard,
+                Loader::None,
+                "ave",
+            ),
+            (
+                "1.8.9",
+                false,
+                false,
+                true,
+                Launcher::Standard,
+                Loader::Forge,
+                "net/minecraft/client/Minecraft",
+            ),
+            (
+                "1.8.9",
+                true,
+                false,
+                false,
+                Launcher::Lunar,
+                Loader::None,
+                "net/minecraft/client/Minecraft",
+            ),
         ];
 
         let client_id: ClassId = PROOF_CLIENT_SYMBOL.parse().unwrap();
@@ -870,8 +1097,8 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_and_ambiguous_probe_reports() {
-        // Lunar + Forge (both versions).
-        for version in ["1.21", "1.21.11"] {
+        // Lunar + Forge (every version).
+        for version in ["1.21", "1.21.11", "1.8.9"] {
             let err = resolve_detected_environment(&ProbeReport {
                 lunar: true,
                 forge: true,
@@ -901,6 +1128,9 @@ mod tests {
             "26.1",
             " 1.21",
             "01.21",
+            "1.8.8",
+            "1.8.0",
+            "1.7.2",
         ] {
             let err = resolve_detected_environment(&ProbeReport {
                 versions: vec![version.to_owned()],
@@ -915,6 +1145,25 @@ mod tests {
                 } if minecraft_version == version
             ));
         }
+
+        // Fabric is not targeted before 1.21.
+        let err = resolve_detected_environment(&ProbeReport {
+            fabric: true,
+            versions: vec!["1.8.9".to_owned()],
+            legacy: true,
+            ..ProbeReport::default()
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BridgeError::UnsupportedEnvironment {
+                detected: Some(Environment {
+                    loader: Loader::Fabric,
+                    ..
+                }),
+                ..
+            }
+        ));
 
         // Ambiguous loader (Fabric + Forge).
         let err = resolve_detected_environment(&ProbeReport {

@@ -3,7 +3,7 @@ use crate::{
     runtime::{
         jni::mapped::Mapped,
         probe::map_local_jni_error,
-        world_cache::{new_block_pos, new_vec3},
+        world_cache::{is_removed, new_block_pos, new_vec3},
     },
 };
 use jvm_link::jni::{
@@ -28,7 +28,6 @@ impl Session {
     pub fn attack(&self, entity_id: i32) -> Result<Option<()>> {
         self.with_controller(move |game, mode, level, player| {
             let target = entity(game, level, entity_id)?;
-            let hand = hand_object(game, Hand::Main)?;
             game.call(
                 mode,
                 "minecraft.multi_player_game_mode.attack",
@@ -36,13 +35,31 @@ impl Session {
                 VOID,
                 &[player.into(), (&target).into()].map(|value: JValue| value.as_jni()),
             )?;
-            swing(game, player, &hand)
+            swing(game, player, Hand::Main)
         })
     }
 
     /// Uses the item held in the selected hand.
     pub fn use_item(&self, hand: Hand) -> Result<Option<()>> {
-        self.with_controller(move |game, mode, _, player| {
+        self.with_controller(move |game, mode, level, player| {
+            if game.legacy() {
+                main_hand_only(hand)?;
+                let held =
+                    game.call_object(player, "minecraft.living_entity.get_main_hand_item")?;
+                // `sendUseItem` dereferences the stack; an empty hand has nothing to use.
+                if held.is_null() {
+                    return Ok(());
+                }
+                game.call(
+                    mode,
+                    "minecraft.multi_player_game_mode.use_item",
+                    &[OBJECT; 3],
+                    ReturnType::Primitive(Primitive::Boolean),
+                    &[player.into(), level.into(), (&held).into()]
+                        .map(|value: JValue| value.as_jni()),
+                )?;
+                return Ok(());
+            }
             let hand = hand_object(game, hand)?;
             game.call(
                 mode,
@@ -75,10 +92,32 @@ impl Session {
                 "location coordinates must be finite",
             ));
         }
-        self.with_controller(move |game, mode, _, player| {
+        self.with_controller(move |game, mode, level, player| {
             let pos = new_block_pos(game, pos)?;
             let face = direction(game, face)?;
             let location = new_vec3(game, location)?;
+            if game.legacy() {
+                // 1.8 to 1.8.9 `onPlayerRightClick(player, world, held, pos, side, hitVec)`.
+                main_hand_only(hand)?;
+                let held =
+                    game.call_object(player, "minecraft.living_entity.get_main_hand_item")?;
+                game.call(
+                    mode,
+                    "minecraft.multi_player_game_mode.use_item_on",
+                    &[OBJECT; 6],
+                    ReturnType::Primitive(Primitive::Boolean),
+                    &[
+                        player.into(),
+                        level.into(),
+                        (&held).into(),
+                        (&pos).into(),
+                        (&face).into(),
+                        (&location).into(),
+                    ]
+                    .map(|value: JValue| value.as_jni()),
+                )?;
+                return Ok(());
+            }
             let hit = game.construct(
                 "minecraft.block_hit_result.new",
                 &[OBJECT, OBJECT, OBJECT, BOOLEAN],
@@ -120,6 +159,17 @@ impl Session {
     pub fn interact(&self, entity_id: i32, hand: Hand) -> Result<Option<()>> {
         self.with_controller(move |game, mode, level, player| {
             let target = entity(game, level, entity_id)?;
+            if game.legacy() {
+                main_hand_only(hand)?;
+                game.call(
+                    mode,
+                    "minecraft.multi_player_game_mode.interact",
+                    &[OBJECT; 2],
+                    ReturnType::Primitive(Primitive::Boolean),
+                    &[player.into(), (&target).into()].map(|value: JValue| value.as_jni()),
+                )?;
+                return Ok(());
+            }
             let hand = hand_object(game, hand)?;
             game.call(
                 mode,
@@ -171,8 +221,7 @@ impl Session {
                 .z()
                 .map_err(|error| map_local_jni_error(game.env, error))?;
             if accepted {
-                let hand = hand_object(game, Hand::Main)?;
-                swing(game, player, &hand)?;
+                swing(game, player, Hand::Main)?;
             }
             Ok(())
         })
@@ -195,7 +244,12 @@ impl Session {
     /// Returns the current progress, or zero when no block is being broken.
     pub fn destroy_progress(&self) -> Result<Option<f32>> {
         self.with_controller(|game, mode, _, _| {
-            if game.call_bool(mode, "minecraft.multi_player_game_mode.is_destroying")? {
+            let destroying = if game.legacy() {
+                game.field_bool(mode, "minecraft.multi_player_game_mode.is_hitting_block")?
+            } else {
+                game.call_bool(mode, "minecraft.multi_player_game_mode.is_destroying")?
+            };
+            if destroying {
                 game.field_float(mode, "minecraft.multi_player_game_mode.destroy_progress")
             } else {
                 Ok(0.0)
@@ -205,10 +259,7 @@ impl Session {
 
     /// Swings the selected hand.
     pub fn swing(&self, hand: Hand) -> Result<Option<()>> {
-        self.with_player(move |game, _, player| {
-            let hand = hand_object(game, hand)?;
-            swing(game, player, &hand)
-        })
+        self.with_player(move |game, _, player| swing(game, player, hand))
     }
 
     fn with_controller<T: Send + 'static>(
@@ -244,7 +295,7 @@ fn entity<'local>(
         &[INT],
         &[id.into()],
     )?;
-    if target.is_null() || game.call_bool(&target, "minecraft.entity.is_removed")? {
+    if target.is_null() || is_removed(game, &target)? {
         return Err(BridgeError::invalid("entity_id", "unknown entity"));
     }
     Ok(target)
@@ -268,13 +319,31 @@ fn hand_object<'local>(game: &mut Mapped<'_, 'local>, hand: Hand) -> Result<JObj
     })
 }
 
-fn swing(game: &mut Mapped<'_, '_>, player: &JObject<'_>, hand: &JObject<'_>) -> Result<()> {
+/// 1.7.10 to 1.8.9 have no offhand.
+fn main_hand_only(hand: Hand) -> Result<()> {
+    match hand {
+        Hand::Main => Ok(()),
+        Hand::Off => Err(BridgeError::invalid(
+            "hand",
+            "this Minecraft version has no offhand",
+        )),
+    }
+}
+
+fn swing(game: &mut Mapped<'_, '_>, player: &JObject<'_>, hand: Hand) -> Result<()> {
+    let symbol = "minecraft.living_entity.swing";
+    if game.legacy() {
+        main_hand_only(hand)?;
+        game.call(player, symbol, &[], VOID, &[])?;
+        return Ok(());
+    }
+    let hand = hand_object(game, hand)?;
     game.call(
         player,
-        "minecraft.living_entity.swing",
+        symbol,
         &[OBJECT],
         VOID,
-        &[JValue::Object(hand).as_jni()],
+        &[JValue::Object(&hand).as_jni()],
     )?;
     Ok(())
 }

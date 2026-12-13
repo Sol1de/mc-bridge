@@ -11,10 +11,14 @@ verifies byte-for-byte that the checked-in `java/bytecode/*.class` files are up 
 
 ## 1. Running the fixture suite
 
-Exercises environment detection (all 10 profiles, ambiguity/shadow-classloader rejection,
+Exercises environment detection (all 10 modern profiles, legacy 1.7.10 to 1.8.9 detection without
+`version.json`, ambiguity/shadow-classloader rejection,
 unsupported loaders), session lifecycle, member resolution, version-specific type adapters, and
 isolated fixtures for player, world, inventory, actions, input, client state, timing hooks, and
-clean disconnect/reconnection:
+clean disconnect/reconnection. `LegacyFixture.java` adds a 1.8.9 Lunar client with MCP names
+(no `version.json`) and checks the legacy paths of world, player, entities, hit, raycast, blocks,
+inventory, effects, options, timer, chat, input and `addScheduledTask` dispatch
+(`src/legacy_fixture.rs`):
 
 ```powershell
 .\tests\java21-host\run.ps1 -JavaHome 'C:\path\to\jdk-21'

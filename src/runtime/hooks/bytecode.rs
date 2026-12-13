@@ -212,7 +212,16 @@ impl ClassRegistry {
 
         if specs.is_empty() {
             let mut jvmti = open_jvmti(backend)?;
-            let res = jvmti.retransform_classes(&[owner]).map_err(map_jvm_error);
+            // Restore through the identity hook rather than a bare retransform: without an
+            // enabled ClassFileLoadHook, HotSpot drops the cached original bytes, and the next
+            // capture reconstitutes the redefined class, which intermittently gave bytes that
+            // failed verification, failed to parse or changed before installation.
+            let res = capture(
+                &mut jvmti,
+                owner,
+                &self.classes[idx].runtime_name,
+                "hook restore",
+            );
             let close_res = jvmti.close().map_err(map_jvm_error);
             res?;
             close_res?;
@@ -253,7 +262,7 @@ impl ClassRegistry {
         check_owner(env)?;
         let captured = (|| {
             let mut jvmti = open_jvmti(backend)?;
-            let original = capture(&mut jvmti, owner, runtime_name);
+            let original = capture(&mut jvmti, owner, runtime_name, "hook capture");
             let close_res = jvmti.close().map_err(map_jvm_error);
             let original = original?;
             close_res?;
@@ -595,6 +604,16 @@ fn load_or_define<'local>(
         .map_err(|error| map_local_jni_error(env, error))
 }
 
+/// Names the hook step in a JVMTI failure.
+fn during(step: &str, error: jvm_link::Error) -> BridgeError {
+    match map_jvm_error(error) {
+        BridgeError::Jvm { message } => BridgeError::Jvm {
+            message: format!("{step}: {message}"),
+        },
+        other => other,
+    }
+}
+
 fn open_jvmti(backend: &Backend) -> Result<JvmtiSession<'_>> {
     let mut session = backend.jvmti_session()?;
     let mut caps = JvmtiCapabilities::default();
@@ -605,7 +624,12 @@ fn open_jvmti(backend: &Backend) -> Result<JvmtiSession<'_>> {
 
 // Only the initiating thread explicitly retransforms this one class. Initial loads and
 // retransforms initiated on other threads must never receive this class's replacement.
-fn capture(session: &mut JvmtiSession<'_>, class: &JClass<'_>, name: &str) -> Result<Vec<u8>> {
+fn capture(
+    session: &mut JvmtiSession<'_>,
+    class: &JClass<'_>,
+    name: &str,
+    step: &str,
+) -> Result<Vec<u8>> {
     let name = name.as_bytes().to_owned();
     let caller = thread::current().id();
     let original = Arc::new(Mutex::new(None));
@@ -625,7 +649,9 @@ fn capture(session: &mut JvmtiSession<'_>, class: &JClass<'_>, name: &str) -> Re
             None
         })
         .map_err(map_jvm_error)?;
-    let result = session.retransform_classes(&[class]).map_err(map_jvm_error);
+    let result = session
+        .retransform_classes(&[class])
+        .map_err(|e| during(step, e));
     session
         .disable_class_file_load_hook()
         .map_err(map_jvm_error)?;
@@ -651,27 +677,50 @@ fn replace(
     let caller = thread::current().id();
     let replacement = Arc::new(Mutex::new(Some(replacement)));
     let pending = replacement.clone();
+    // What the JVM supplied instead of the captured bytes, for the error below.
+    let seen = Arc::new(Mutex::new(None));
+    let seen_by_hook = seen.clone();
     session
         .enable_class_file_load_hook(move |event| {
             if !event.redefining
                 || caller != thread::current().id()
                 || event.name.is_some_and(|value| value.to_bytes() != name)
-                || event.bytes != original
             {
+                return None;
+            }
+            if event.bytes != original {
+                let at = event
+                    .bytes
+                    .iter()
+                    .zip(&original)
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(event.bytes.len().min(original.len()));
+                *seen_by_hook.lock().unwrap() = Some(format!(
+                    "{} bytes supplied, {} captured, first difference at {at}",
+                    event.bytes.len(),
+                    original.len()
+                ));
                 return None;
             }
             pending.lock().unwrap().take()
         })
         .map_err(map_jvm_error)?;
-    let retransform_res = session.retransform_classes(&[class]).map_err(map_jvm_error);
+    let retransform_res = session
+        .retransform_classes(&[class])
+        .map_err(|e| during("hook install", e));
     let disable_res = session
         .disable_class_file_load_hook()
         .map_err(map_jvm_error);
     retransform_res?;
     disable_res?;
     if replacement.lock().unwrap().is_some() {
+        let seen = seen.lock().unwrap().take();
         return Err(BridgeError::Jvm {
-            message: "JVMTI hook class changed during installation".into(),
+            message: format!(
+                "JVMTI hook class changed during installation ({})",
+                seen.as_deref()
+                    .unwrap_or("no class file event on this thread")
+            ),
         });
     }
     Ok(())
