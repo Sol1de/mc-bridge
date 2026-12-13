@@ -143,9 +143,9 @@ dependencies = [
 
 [[package]]
 name = "mc-mappings"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f1958e9a63da37366a7df9eb166a6b4835f2d31a7d3c568d269d4d9ed89ddb7"
+checksum = "a05014a697bbc52f57753de3245543763ec9b1bb49d6ca2f7e32a49f19b22931"
 dependencies = [
  "serde",
  "serde_json",

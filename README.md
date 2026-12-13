@@ -2,7 +2,7 @@
 
 Minecraft façade for native Rust code running inside a Java 21 JVM on Windows x64, built on
 [jvm-link](https://github.com/Sol1de/jvm-link) (`0.2.0`, with `jvmti`) and
-[mc-mappings](https://github.com/Sol1de/mc-mappings) (`0.2.1`, `data_version` 5).
+[mc-mappings](https://github.com/Sol1de/mc-mappings) (`0.3.0`, `data_version` 6).
 
 `mc-bridge` exposes owned Rust values only — no `JNIEnv`, raw JNI handles, `jobject`, class loaders,
 or obfuscated names ever cross the public API. It covers session lifecycle, game-thread dispatch,

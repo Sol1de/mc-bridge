@@ -10,5 +10,5 @@ exclude = [".github/"]
 
 [dependencies]
 jvm-link = { version = "0.2.0", features = ["jvmti"] }
-mc-mappings = "0.2.1"
+mc-mappings = "0.3.0"
 serde_json = "1"

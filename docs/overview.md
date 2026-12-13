@@ -38,7 +38,7 @@ support — and validated in-game with `tests/ingame-harness`:
 
 ### Legacy versions (1.7.10, 1.8, 1.8.9)
 
-`mc-mappings` `0.2.1` (`data_version` 5) maps seven configurations: Standard Vanilla and Standard
+`mc-mappings` `0.3.0` (`data_version` 6) maps seven configurations: Standard Vanilla and Standard
 Forge for 1.7.10, 1.8 and 1.8.9, plus Lunar 1.8.9. `Bridge::connect` detects them (these client jars
 ship no `version.json`, see [architecture.md](architecture.md#bootstrap-without-circular-resolution)).
 The API reads the MCP fields and helpers of those versions (`Mapped::legacy`): entity position,
@@ -72,7 +72,7 @@ motion and riding fields, `MovingObjectPosition` fields, `ItemStack.stackSize`, 
 | Operating system & arch | Windows x64 (`x86_64-pc-windows-msvc` — enforced at compile time) |
 | Host JVM | Java 21 |
 | Rust edition | 2024 |
-| Runtime dependencies | `jvm-link 0.2.0` (`features = ["jvmti"]`), `mc-mappings 0.2.1` (`data_version` 5), `serde_json 1` |
+| Runtime dependencies | `jvm-link 0.2.0` (`features = ["jvmti"]`), `mc-mappings 0.3.0` (`data_version` 6), `serde_json 1` |
 
 Unsupported configurations (such as Lunar + Forge, Quilt, NeoForge, or other Minecraft versions)
 are rejected explicitly during `Bridge::connect` with `BridgeError::UnsupportedEnvironment`.

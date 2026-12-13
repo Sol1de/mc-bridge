@@ -1,7 +1,7 @@
 # `mc-mappings` Symbol Appendix
 
 Complete catalog of every semantic `mc-mappings` identifier used by `mc-bridge`, provided by
-`mc-mappings` `0.2.1` (`data_version` 5, `schema_version` 2) across all ten supported 1.21 and
+`mc-mappings` `0.3.0` (`data_version` 6, `schema_version` 2) across all ten supported 1.21 and
 1.21.11 configurations. The 1.7.10, 1.8 and 1.8.9 configurations resolve only the subset with an
 MCP equivalent plus the legacy-only symbols below (see `mc-mappings` `spec/catalog.md`); every
 other symbol is `AbsentInVersion` there.

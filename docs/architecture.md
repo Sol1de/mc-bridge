@@ -68,7 +68,7 @@ java/
   enabling `ClassFileLoadHook` only for the duration of a targeted `RetransformClasses` call, and
   disabling the hook before closing the JVMTI session.
 
-### `mc-mappings` (`0.2.1`, `data_version` 5)
+### `mc-mappings` (`0.3.0`, `data_version` 6)
 
 - `mc-bridge` loads `Dataset::minecraft_v1()` once into a process-wide `OnceLock` and verifies
   `data_version >= 2` (unit tests audit `data_version >= 5`).
