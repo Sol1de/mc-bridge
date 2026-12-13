@@ -5,6 +5,13 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+/// How long `close` waits for other threads' `jvm-link` scopes to end.
+const OTHER_SCOPES_GRACE: Duration = Duration::from_secs(1);
 
 type ResourceCleanup = Box<dyn FnMut(&Backend) -> Result<()> + Send>;
 
@@ -93,7 +100,22 @@ impl Backend {
 
     pub(crate) fn close(&self) -> Result<()> {
         match self {
-            Self::Jvm(connection) => connection.close().map_err(map_jvm_error),
+            Self::Jvm(connection) => {
+                // jvm-link refuses to close while any other thread of this JVM is attached by
+                // jvm-link, even through another connection; such scopes are ending, so retry.
+                let deadline = Instant::now() + OTHER_SCOPES_GRACE;
+                loop {
+                    match connection.close() {
+                        Err(jvm_link::Error::CleanupPending { owners })
+                            if !owners.contains(&thread::current().id())
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        result => return result.map_err(map_jvm_error),
+                    }
+                }
+            }
             #[cfg(test)]
             Self::Fake(fake) => fake.close(),
         }
