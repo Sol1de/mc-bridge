@@ -45,7 +45,8 @@ The API reads the MCP fields and helpers of those versions (`Mapped::legacy`): e
 motion and riding fields, `MovingObjectPosition` fields, `ItemStack.stackSize`, `EnchantmentHelper`,
 `Potion.potionTypes`, block materials, `World.rayTraceBlocks`, `Timer.timerSpeed`, float options,
 `EntityPlayerSP.sendChatMessage`. This is validated on a 1.8.9 Lunar fixture
-([java21-host.md](testing/java21-host.md)), not in-game. Differences from 1.21:
+([java21-host.md](testing/java21-host.md)) and in-game on Standard Vanilla and Lunar 1.8.9
+([ingame-harness.md](testing/ingame-harness.md#legacy-versions)). Differences from 1.21:
 
 - Values keep their legacy form: dimensions are mapped from the dimension id
   (`minecraft:overworld`, `minecraft:the_nether`, `minecraft:the_end`, else the number); entity
@@ -57,9 +58,11 @@ motion and riding fields, `MovingObjectPosition` fields, `ItemStack.stackSize`, 
   `Hit::Block.inside` are `false`, `attack_strength` is `1.0`, `item_cooldown` is `0.0`, offhand
   slots are `None`. `Hand::Off` and swap button `40` are `InvalidArgument`.
 - Chat messages are limited to 100 UTF-16 units and sent as typed (commands included).
-- `camera`, `turn`, `Key::SwapOffhand`, and symbols missing in 1.7.10 (`use_on`, block-destroy
-  calls, `tab`, `set_sprinting`) fail with `BridgeError::Mapping` and `ResolveError::AbsentInVersion`;
-  nothing is guessed. Tick, frame and packet hooks are not validated on these versions.
+- `camera`, `turn`, `Key::SwapOffhand`, `subscribe_packets` with `EntityMotion` or `EntityPosition`
+  (no packet getters are mapped), and symbols missing in 1.7.10 (`use_on`, block-destroy calls,
+  `tab`, `set_sprinting`) fail with `BridgeError::Mapping` and `ResolveError::AbsentInVersion`;
+  nothing is guessed. `input` leaves out `Key::SwapOffhand` (19 bindings). Tick, frame and
+  `MovePlayer` packet hooks are validated in-game on 1.8.9 only.
 - Game-thread dispatch uses `IThreadListener.addScheduledTask` (1.8 and later). 1.7.10 has no
   equivalent: operations work only when called on the client thread.
 - `jvm-link 0.2.0` only attaches to a Java 21 JVM; Standard Vanilla and Forge normally run these

@@ -75,10 +75,17 @@ impl Session {
         let mut targets = Vec::new();
         for &kind in &unique_kinds {
             match kind {
+                // 1.8.9 and older map no velocity or position getters on these packets.
                 PacketKind::EntityMotion => {
+                    if !members
+                        .is_symbol_in_version("minecraft.set_entity_motion_packet.get_movement")
+                    {
+                        members.require_method("minecraft.set_entity_motion_packet.get_xa")?;
+                    }
                     targets.push(HookTarget::Intercept(InterceptKind::EntityMotion));
                 }
                 PacketKind::EntityPosition => {
+                    members.require_method("minecraft.move_entity_packet.get_xa")?;
                     targets.push(HookTarget::Intercept(InterceptKind::TeleportEntity));
                     targets.push(HookTarget::Intercept(InterceptKind::MoveEntity));
                     if members.is_symbol_in_version(InterceptKind::EntityPositionSync.symbol()) {

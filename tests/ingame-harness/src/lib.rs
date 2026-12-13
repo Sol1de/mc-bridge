@@ -670,8 +670,10 @@ fn run_title_screen(session: &Arc<Session>, report: &mut Report) {
         "input(title)",
         (|| {
             let keys = session.input().map_err(|e| e.to_string())?;
-            if keys.len() != 20 {
-                return Err(format!("expected 20 bindings, got {}", keys.len()));
+            // No swap offhand binding before 1.9.
+            let expected = if is_legacy(session) { 19 } else { 20 };
+            if keys.len() != expected {
+                return Err(format!("expected {expected} bindings, got {}", keys.len()));
             }
             let _ = session
                 .physical_key(Key::Attack)
@@ -692,7 +694,7 @@ fn run_title_screen(session: &Arc<Session>, report: &mut Report) {
             }
             session.click_key(Key::Sneak).map_err(|e| e.to_string())?;
             expect_invalid("click_key(Hotbar(9))", session.click_key(Key::Hotbar(9)))?;
-            Ok("20 keys + set_key + click_key reflected".into())
+            Ok(format!("{expected} keys + set_key + click_key reflected"))
         })(),
     );
 
@@ -914,6 +916,10 @@ fn run_in_world(
                     {
                         let _ = s.set_rotation(orig);
                         return Err(format!("rotation mismatch: {:?}", after.entity.rotation));
+                    }
+                    if is_legacy(&s) {
+                        let _ = s.set_rotation(orig);
+                        return expect_absent("turn", s.turn(10.0, 0.0));
                     }
                     s.turn(10.0, 0.0)
                         .map_err(|e| e.to_string())?
@@ -1284,13 +1290,19 @@ fn run_in_world(
     report.check(
         "client_state(camera+effects+attributes+cooldown+tick_scale)",
         (|| {
-            let cam = session
-                .camera()
-                .map_err(|e| e.to_string())?
-                .ok_or("camera none")?;
-            if !cam.fov_degrees.is_finite() {
-                return Err("non-finite camera fov".into());
-            }
+            let fov = if is_legacy(session) {
+                expect_absent("camera", session.camera())?;
+                f32::NAN
+            } else {
+                let cam = session
+                    .camera()
+                    .map_err(|e| e.to_string())?
+                    .ok_or("camera none")?;
+                if !cam.fov_degrees.is_finite() {
+                    return Err("non-finite camera fov".into());
+                }
+                cam.fov_degrees
+            };
             let effs = session
                 .effects()
                 .map_err(|e| e.to_string())?
@@ -1329,7 +1341,7 @@ fn run_in_world(
             }
             Ok(format!(
                 "fov={} effects={} attrs={}",
-                cam.fov_degrees,
+                fov,
                 effs.len(),
                 attrs.len()
             ))
@@ -1483,23 +1495,27 @@ fn run_in_world(
                 "subscribe_packets(&[])",
                 session.subscribe_packets(&[], |_| PacketDecision::Pass),
             )?;
+            let mut kinds = vec![PacketKind::MovePlayer];
+            if is_legacy(session) {
+                for kind in [PacketKind::EntityMotion, PacketKind::EntityPosition] {
+                    expect_absent(
+                        &format!("subscribe_packets({kind:?})"),
+                        session.subscribe_packets(&[kind], |_| PacketDecision::Pass),
+                    )?;
+                }
+            } else {
+                kinds.extend([PacketKind::EntityMotion, PacketKind::EntityPosition]);
+            }
             let held_count = Arc::new(AtomicUsize::new(0));
             let held_cb = held_count.clone();
             let p_sub = session
-                .subscribe_packets(
-                    &[
-                        PacketKind::EntityMotion,
-                        PacketKind::EntityPosition,
-                        PacketKind::MovePlayer,
-                    ],
-                    move |ev| match ev {
-                        PacketEvent::MovePlayer { .. } => {
-                            held_cb.fetch_add(1, Ordering::SeqCst);
-                            PacketDecision::Hold
-                        }
-                        _ => PacketDecision::Pass,
-                    },
-                )
+                .subscribe_packets(&kinds, move |ev| match ev {
+                    PacketEvent::MovePlayer { .. } => {
+                        held_cb.fetch_add(1, Ordering::SeqCst);
+                        PacketDecision::Hold
+                    }
+                    _ => PacketDecision::Pass,
+                })
                 .map_err(|e| e.to_string())?;
             let orig_rot = snap.entity.rotation;
             let _ = session.set_rotation(mc_bridge::Rotation {
@@ -1575,6 +1591,15 @@ fn run_disconnect(state: &mut AgentState, report: &mut Report) {
     }
 }
 
+/// Minecraft 1.7.10 to 1.8.9 (no offhand, camera or packet hook validation).
+#[cfg_attr(test, allow(dead_code))]
+fn is_legacy(session: &Session) -> bool {
+    matches!(
+        session.environment().minecraft_version.as_str(),
+        "1.7.10" | "1.8" | "1.8.9"
+    )
+}
+
 #[cfg_attr(test, allow(dead_code))]
 fn expect_invalid<T: std::fmt::Debug>(
     label: &str,
@@ -1583,6 +1608,24 @@ fn expect_invalid<T: std::fmt::Debug>(
     match res {
         Err(BridgeError::InvalidArgument { .. }) => Ok(()),
         other => Err(format!("{label}: expected InvalidArgument, got {other:?}")),
+    }
+}
+
+/// Expects `BridgeError::Mapping` for a symbol the running version lacks.
+#[cfg_attr(test, allow(dead_code))]
+fn expect_absent<T: std::fmt::Debug>(
+    label: &str,
+    res: mc_bridge::Result<T>,
+) -> std::result::Result<(), String> {
+    match res {
+        Err(error @ BridgeError::Mapping { .. })
+            if error.to_string().contains("does not exist in") =>
+        {
+            Ok(())
+        }
+        other => Err(format!(
+            "{label}: expected an absent mapping, got {other:?}"
+        )),
     }
 }
 

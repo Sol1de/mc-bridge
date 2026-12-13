@@ -62,12 +62,14 @@ fn is_valid_glfw_key(code: i32) -> bool {
 }
 
 impl Session {
-    /// Returns the logical state of all supported bindings, including the nine hotbar slots.
+    /// Returns the logical state of all bindings this version has, including the nine hotbar
+    /// slots (`Key::SwapOffhand` is left out before 1.9).
     pub fn input(&self) -> Result<Vec<(Key, bool)>> {
         self.with_game_thread(|env, members, client| {
             let mut game = Mapped { env, members };
             let options = game.field_object(client, "minecraft.client.options")?;
             KEYS.into_iter()
+                .filter(|(_, symbol)| members.is_symbol_in_version(symbol))
                 .map(|(key, _)| key)
                 .chain((0..HOTBAR_SLOTS).map(Key::Hotbar))
                 .map(|key| {

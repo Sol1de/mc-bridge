@@ -97,6 +97,11 @@ impl MemberCache {
             .exists_in(symbol, &self.selection.configuration.minecraft_version)
     }
 
+    /// Fails with `BridgeError::Mapping` if the method `symbol` is not mapped in this version.
+    pub(crate) fn require_method(&self, symbol: &str) -> Result<()> {
+        resolve_method_mapping(self.selection, symbol).map(|_| ())
+    }
+
     /// Returns whether the mapped method `symbol` returns `void` in the session's version.
     pub(crate) fn returns_void(&self, symbol: &str) -> Result<bool> {
         Ok(resolve_method_mapping(self.selection, symbol)?

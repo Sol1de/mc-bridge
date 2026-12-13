@@ -55,9 +55,11 @@ impl Session {
         let hooks = self.timing_hooks.clone();
         let backend = self.backend.clone();
         self.with_player(move |game, client, _| {
-            let state = hooks.acquire(&backend, game.env, game.members, TimingHook::Fov)?;
             let renderer = game.field_object(client, "minecraft.client.game_renderer")?;
+            // Before the hook: versions without a camera object (1.8.9 and older) fail here
+            // with `AbsentInVersion` instead of rewriting their differently shaped FOV method.
             let camera = game.call_object(&renderer, "minecraft.game_renderer.get_main_camera")?;
+            let state = hooks.acquire(&backend, game.env, game.members, TimingHook::Fov)?;
             let position = game.call_object(&camera, "minecraft.camera.get_position")?;
             let rendered_fov = game
                 .env

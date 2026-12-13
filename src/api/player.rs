@@ -152,6 +152,9 @@ impl Session {
             ));
         }
         self.with_player(move |game, client, _| {
+            const TURN: &str = "minecraft.mouse_handler.turn_player";
+            // Before the deltas: 1.8.9 and older map them as ints but have no turnPlayer.
+            game.members.require_method(TURN)?;
             let mouse = game.field_object(client, "minecraft.client.mouse_handler")?;
             let dx = "minecraft.mouse_handler.accumulated_dx";
             let dy = "minecraft.mouse_handler.accumulated_dy";
@@ -165,7 +168,7 @@ impl Session {
             // Use one nominal game tick for the smooth-camera time step.
             let result = game.call(
                 &mouse,
-                "minecraft.mouse_handler.turn_player",
+                TURN,
                 &[JavaType::Primitive(Primitive::Double)],
                 VOID,
                 &[JValue::Double(0.05).as_jni()],
