@@ -212,9 +212,16 @@ impl ClassRegistry {
 
         if specs.is_empty() {
             let mut jvmti = open_jvmti(backend)?;
-            let res = jvmti
-                .retransform_classes(&[owner])
-                .map_err(|e| during("hook restore", e));
+            // Restore through the identity hook rather than a bare retransform: without an
+            // enabled ClassFileLoadHook, HotSpot drops the cached original bytes, and the next
+            // capture reconstitutes the redefined class, which intermittently gave bytes that
+            // failed verification, failed to parse or changed before installation.
+            let res = capture(
+                &mut jvmti,
+                owner,
+                &self.classes[idx].runtime_name,
+                "hook restore",
+            );
             let close_res = jvmti.close().map_err(map_jvm_error);
             res?;
             close_res?;
@@ -255,7 +262,7 @@ impl ClassRegistry {
         check_owner(env)?;
         let captured = (|| {
             let mut jvmti = open_jvmti(backend)?;
-            let original = capture(&mut jvmti, owner, runtime_name);
+            let original = capture(&mut jvmti, owner, runtime_name, "hook capture");
             let close_res = jvmti.close().map_err(map_jvm_error);
             let original = original?;
             close_res?;
@@ -617,7 +624,12 @@ fn open_jvmti(backend: &Backend) -> Result<JvmtiSession<'_>> {
 
 // Only the initiating thread explicitly retransforms this one class. Initial loads and
 // retransforms initiated on other threads must never receive this class's replacement.
-fn capture(session: &mut JvmtiSession<'_>, class: &JClass<'_>, name: &str) -> Result<Vec<u8>> {
+fn capture(
+    session: &mut JvmtiSession<'_>,
+    class: &JClass<'_>,
+    name: &str,
+    step: &str,
+) -> Result<Vec<u8>> {
     let name = name.as_bytes().to_owned();
     let caller = thread::current().id();
     let original = Arc::new(Mutex::new(None));
@@ -639,7 +651,7 @@ fn capture(session: &mut JvmtiSession<'_>, class: &JClass<'_>, name: &str) -> Re
         .map_err(map_jvm_error)?;
     let result = session
         .retransform_classes(&[class])
-        .map_err(|e| during("hook capture", e));
+        .map_err(|e| during(step, e));
     session
         .disable_class_file_load_hook()
         .map_err(map_jvm_error)?;

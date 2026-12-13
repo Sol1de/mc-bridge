@@ -177,7 +177,8 @@ ClassRegistry (bytecode.rs)
   3. Build spec strings for all active HookBindings on the target class
   4. Rewrite baseline bytes in Java via BridgeTransform.rewrite(original, specs)
   5. Install patched bytes via JVMTI ClassFileLoadHook (only if baseline still matches)
-  6. On last unsubscribe/release, retransform with no replacement to restore original bytecode
+  6. On last unsubscribe/release, retransform through the identity hook to restore the baseline
+     (a bare retransform would drop HotSpot's cached baseline; see `apply_class`)
 ```
 
 - **Outside-callback rewriting** — Bytecode transformation happens *outside* the JVMTI
